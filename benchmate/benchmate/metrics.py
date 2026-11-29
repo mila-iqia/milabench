@@ -403,7 +403,10 @@ class TimedIterator:
 
         try:
             while True:
-                assert self.unique_iterator == id(iterator)
+                # A newer iterator took over (lightning creates the iterator of the next
+                # epoch before closing this one): this one is done
+                if self.unique_iterator != id(iterator):
+                    break
 
                 try:
                     if first_batches:
@@ -436,7 +439,10 @@ class TimedIterator:
                     break
         finally:
             self.multi_call_guard -= 1
-            self.unique_iterator = None
+            # only if no newer iterator was created meanwhile: resetting it would
+            # make the newer one stop right away
+            if self.unique_iterator == id(iterator):
+                self.unique_iterator = None
             self.record_lap("iter_end")
             self._push()
             self._push_total_time_elapsed()

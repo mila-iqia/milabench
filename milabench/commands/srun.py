@@ -205,3 +205,58 @@ class TorchrunSrun(ForeachSrun):
         main = deepcopy(self.executor)
         main.wrapper_argv = (*main.wrapper_argv, "--node-rank=0")
         return main
+
+
+class SlurmMachineRank(WrapperCommand):
+    """Give ``accelerate launch`` its machine rank from ``SLURM_NODEID``.
+
+    The workers all receive the same argv through one srun; the placeholder
+    ``--machine_rank=SLURM`` is replaced by ``SLURM_NODEID + 1`` (workers run
+    under ``srun -x main``, so their step-local ids are 0..N-2).
+    """
+
+    PLACEHOLDER = "SLURM"
+
+    SCRIPT = (
+        'r=$((${SLURM_NODEID:-0} + 1)); i=0\n'
+        'for a do\n'
+        '  [ $i = 0 ] && set --\n'
+        '  i=1\n'
+        '  [ "$a" = "--machine_rank=SLURM" ] && a="--machine_rank=$r"\n'
+        '  set -- "$@" "$a"\n'
+        'done\n'
+        'exec "$@"'
+    )
+
+    def __init__(self, executor: Command, **kwargs) -> None:
+        super().__init__(executor, "sh", "-c", self.SCRIPT, "sh", **kwargs)
+
+
+class AccelerateSrun(ForeachSrun):
+    """``accelerate launch`` on main locally (rank 0), on the workers via one srun.
+
+    Replaces :class:`AccelerateAllNodes` (one ssh per worker node): clusters that
+    refuse ssh between compute nodes (lynx) still allow ``srun --overlap``.
+    """
+
+    def __init__(self, executor: Command, **kwargs) -> None:
+        super().__init__(executor, **kwargs)
+        self.launch_options = kwargs
+
+    def single_node(self) -> Command:
+        from . import AccelerateAllNodes
+
+        return AccelerateAllNodes(self.executor, **self.launch_options).single_node()
+
+    def main_executor(self) -> Command:
+        from . import AccelerateLaunchCommand
+
+        return AccelerateLaunchCommand(self.executor, rank=0, **self.launch_options)
+
+    def worker_executor(self) -> Command:
+        from . import AccelerateLaunchCommand
+
+        worker = super().worker_executor()
+        return SlurmMachineRank(
+            AccelerateLaunchCommand(worker, rank=SlurmMachineRank.PLACEHOLDER, **self.launch_options)
+        )

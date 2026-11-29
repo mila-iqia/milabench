@@ -674,3 +674,34 @@ class TestTorchrunSrunMainRank:
             a == "--node-rank" or a.startswith("--node-rank=")
             for a in worker_argv[: worker_argv.index("--")]
         )
+
+    def test_accelerate_srun_machine_rank(self):
+        import subprocess
+
+        from milabench.commands import PackCommand
+        from milabench.commands.srun import AccelerateSrun, SlurmMachineRank, SrunExceptMain
+
+        pack = self._stub_pack(devices=(0, 1))
+        type(pack).resolve_argument = lambda self, name, default: default
+        plan = AccelerateSrun(PackCommand(pack, "main.py", "--repeats", "30"))
+
+        main, worker = plan.executors
+        assert isinstance(worker, SrunExceptMain)
+        main_argv = main.argv()
+        assert "--machine_rank=0" in main_argv
+        assert "--num_machines=3" in main_argv
+        assert "--main_process_ip=172.30.1.1" in main_argv
+
+        worker_argv = worker.argv()
+        assert worker_argv[:5] == ["milabench", "slurm", "srun", "-x", "tri0001"]
+        assert "--machine_rank=SLURM" in worker_argv
+        assert "--machine_rank=0" not in worker_argv
+
+        # the wrapper substitutes SLURM_NODEID + 1, leaving the other arguments untouched
+        script = SlurmMachineRank.SCRIPT.replace('exec "$@"', 'printf "%s\\n" "$@"')
+        out = subprocess.run(
+            ["sh", "-c", script, "sh", "accelerate", "--machine_rank=SLURM", "a b", "--x=SLURM"],
+            env={"SLURM_NODEID": "1", "PATH": os.environ["PATH"]},
+            capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+        assert out == ["accelerate", "--machine_rank=2", "a b", "--x=SLURM"]

@@ -157,3 +157,13 @@ if __name__ == "__main__":
         ).give()
         gv["?eval/episode_reward"].map(lambda reward: -reward.item()).as_("loss").give()
         main()
+
+    # The run is over and its metrics are out: skip interpreter/C++ teardown, where
+    # XLA's runtime threads can abort with "terminate called after throwing an instance
+    # of '@' / FATAL: exception not rethrown" (rc -6) after all 180 rates were logged
+    # (brax, LynxResized_78a1cfcc and 6 times in LynxSizing). Same fix as purejaxrl.
+    import os
+    import sys
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
