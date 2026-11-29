@@ -201,3 +201,64 @@ class TestAutoSizeFixedTorchmem:
             path,
         )
         assert sizer.size("bench", "6000MiB") == 64
+
+
+def _fake_pack(name, run_name, gid):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        config={
+            "name": name,
+            "run_name": run_name,
+            "tag": [name, f"D{gid}"],
+            "devices": [gid],
+        },
+        dirs=SimpleNamespace(),
+    )
+
+
+def test_scaler_same_batch_size_for_every_pack(tmp_path, monkeypatch):
+    """The packs of a benchmark resolve their argv one by one: a scaling file (or option)
+    changing in between must not give them different batch sizes (LynxSizing bert-fp16 ran
+    D0 at 88 and D1..D7 at the default 32, recorded as a single observation of batch 39)"""
+    from milabench.sizer import resolve_argv
+    from milabench.system import apply_system, system_global
+
+    profile = _write_scaling(tmp_path, [_obs(16, 3600, 1600), _obs(32, 5200, 3200), _obs(64, 8400, 6400)])
+    missing = tmp_path / "missing.yaml"
+    monkeypatch.delenv("MILABENCH_SIZER_CONFIG", raising=False)
+    system_global.set({"options": {}})
+
+    conf = {"sizer.auto": 1, "sizer.multiple": 8, "sizer.capacity": "12000 MiB", "sizer.config": str(profile)}
+    with apply_system(conf):
+        sizes = []
+        for gid in range(8):
+            sizes.append(resolve_argv(_fake_pack("bench", "auto_pass.1", gid), ["auto_batch(32)"])[0])
+            # what the environment did to D1..D7 in the sizing run: the profile disappears
+            monkeypatch.setenv("MILABENCH_SIZER_CONFIG", str(missing))
+
+        assert sizes[0] != "32", "the first pack should be sized from the profile"
+        assert len(set(sizes)) == 1, sizes
+
+        # another run (multirun pass) is sized again
+        other = resolve_argv(_fake_pack("bench", "auto_pass.2", 0), ["auto_batch(32)"])[0]
+        assert other == "32"
+
+
+def test_sizer_options_environment_wins_consistently(tmp_path, monkeypatch):
+    """SizerOptions.instance() and option() agree (environment > system), and reading an option
+    does not overwrite the system value for later readers"""
+    from milabench.system import SizerOptions, apply_system, option, system_global
+
+    system_global.set({"options": {}})
+    monkeypatch.setenv("MILABENCH_SIZER_CONFIG", "/env/scaling.yaml")
+
+    with apply_system({"sizer.config": "pass.yaml", "sizer.multiple": 32}):
+        assert SizerOptions.instance().config == "/env/scaling.yaml"
+        assert option("sizer.config", str) == "/env/scaling.yaml"
+        assert system_global.get()["options"]["sizer"]["config"] == "pass.yaml"
+        assert SizerOptions.instance().multiple == 32
+
+    monkeypatch.delenv("MILABENCH_SIZER_CONFIG")
+    with apply_system({"sizer.config": "pass.yaml"}):
+        assert SizerOptions.instance().config == "pass.yaml"

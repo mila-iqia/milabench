@@ -253,11 +253,11 @@ def option(name, etype, default=None):
     if final_value is None:
         return None
     try:
-        value = etype(final_value)
-        lookup[frags[-1]] = value
-        return value
+        # The resolved value is not written back into the system options: it would replace the
+        # value of the system (a multirun pass) by the environment one for every later reader
+        return etype(final_value)
     except ValueError:
-        print(f"{name}={value} expected type {etype} got {type(value)}")
+        print(f"{name}={final_value} expected type {etype} got {type(final_value)}")
         return None
 
 
@@ -333,9 +333,11 @@ class SizerOptions:
 
     @staticmethod
     def instance():
-        system_config = system_global.get() or {}
-        instance = SizerOptions(**system_config.get("options", {}).get("sizer", {}))
-        return instance
+        # Every field goes through option() (environment > system > default), like the other
+        # readers of these options. Passing the system values as arguments made the system win
+        # here and the environment win in option(): a multirun pass setting sizer.config read one
+        # file for the first pack and the MILABENCH_SIZER_CONFIG one for the others.
+        return SizerOptions()
 
     @property
     def size(self):
@@ -361,9 +363,8 @@ class CPUOptions:
 
     @staticmethod
     def instance():
-        system_config = system_global.get() or {}
-        instance =  CPUOptions(**system_config.get("options", {}).get("cpu", {}))
-        return instance
+        # see SizerOptions.instance
+        return CPUOptions()
 
     @property
     def cpu_max(self):

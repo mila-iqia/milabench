@@ -1044,3 +1044,137 @@ class TestExtractorRecordsOOM:
         extractor, path = self._extractor(tmp_path, monkeypatch)
         self._run(extractor, ["ValueError: something else"], rc=1)
         assert "bench" not in extractor.memory
+
+
+class TestMemoryUsageExtractorOOM:
+    """A failed run is recorded as out of memory (the sizer bisects below it next time), else the
+    sizer retries the same batch size forever (LynxSizingEdge: llm-full-mp-gpus 7x at 144)."""
+
+    def run(self, tmp_path, monkeypatch, memory, return_code, lines=()):
+        save = tmp_path / "scaling.yaml"
+        save.write_text("version: 2.0\n")
+        opts = MagicMock()
+        opts.save = str(save)
+        opts.config = str(save)
+        monkeypatch.setattr(SizerOptions, "instance", staticmethod(lambda: opts))
+
+        layer = MemoryUsageExtractor()
+        layer.filepath = str(save)
+        pack = MagicMock()
+        pack.config = {"name": "llm-full-mp-gpus"}
+        entry = MagicMock()
+        entry.pack = pack
+
+        layer.on_start(entry)
+        layer.on_batch_size_set(pack, None, 144)
+        entry.data = {"gpudata": {str(i): {"memory": [memory, 183359], "load": 1.0} for i in range(8)}}
+        layer.on_data(entry)
+        for line in lines:
+            entry.data = line
+            layer.on_line(entry)
+        entry.data = {"return_code": return_code}
+        layer.on_end(entry)
+        return layer.memory.get("llm-full-mp-gpus", {}).get("observations", [])
+
+    def test_crash_with_a_full_gpu_is_oom(self, tmp_path, monkeypatch):
+        obs = self.run(tmp_path, monkeypatch, memory=183342, return_code=1)
+        assert [o["batch_size"] for o in obs if o.get("oom")] == [144]
+
+    def test_killed_with_a_full_gpu_is_not_oom(self, tmp_path, monkeypatch):
+        # executor timeout (SIGTERM): too slow, not out of memory
+        obs = self.run(tmp_path, monkeypatch, memory=183342, return_code=-15)
+        assert not any(o.get("oom") for o in obs)
+
+    def test_crash_below_full_is_not_oom(self, tmp_path, monkeypatch):
+        obs = self.run(tmp_path, monkeypatch, memory=120000, return_code=1)
+        assert not any(o.get("oom") for o in obs)
+
+    def test_nccl_out_of_memory_line_is_oom(self, tmp_path, monkeypatch):
+        line = "lg01: NCCL WARN Cuda failure 2 'out of memory'"
+        obs = self.run(tmp_path, monkeypatch, memory=120000, return_code=1, lines=[line])
+        assert [o["batch_size"] for o in obs if o.get("oom")] == [144]
+
+
+def test_cap_observed_counts_entries_copied_without_perf(tmp_path, monkeypatch):
+    """diffusion-nodes is diffusion-gpus without perf: the cap is its largest batch (128), not
+    the fit's 136 (180 GB of 183 GB at 128)"""
+    from milabench.sizer import Sizer
+
+    scaling = tmp_path / "scaling.yaml"
+    obs = [
+        f"  - {{batch_size: {bs}, cpu: 0, memory: {mem} MiB, torchmem: {mem - 2000} MiB, time: {i}}}"
+        for i, (bs, mem) in enumerate([(32, 50000), (64, 95000), (128, 180638)])
+    ]
+    scaling.write_text("version: 2.0\ndiffusion-nodes:\n  observations:\n" + "\n".join(obs) + "\n")
+    monkeypatch.setenv("MILABENCH_SIZER_AUTO", "1")
+    monkeypatch.setenv("MILABENCH_SIZER_CONFIG", str(scaling))
+    monkeypatch.setenv("MILABENCH_SIZER_CAP_OBSERVED", "1")
+    monkeypatch.setenv("MILABENCH_SIZER_MULTIPLE", "8")
+
+    assert Sizer().auto_size("diffusion-nodes", "183359 MiB") == 128
+
+
+def _write_observations(tmp_path, bench, rows):
+    scaling = tmp_path / "scaling.yaml"
+    lines = []
+    for bs, mem, t in rows:
+        if mem is None:
+            lines.append(f"  - {{batch_size: {bs}, oom: true, time: {t}}}")
+        else:
+            lines.append(f"  - {{batch_size: {bs}, cpu: 0, memory: {mem} MiB, perf: 1.0, time: {t}}}")
+    scaling.write_text(f"version: 2.0\n{bench}:\n  observations:\n" + "\n".join(lines) + "\n")
+    return scaling
+
+
+def test_oom_bound_latest_observation_decides():
+    from milabench.sizer import oom_bound
+
+    ran = lambda bs, t: {"batch_size": bs, "memory": "1 MiB", "perf": 1.0, "time": t}
+    oom = lambda bs, t: {"batch_size": bs, "oom": True, "time": t}
+    # an OOM superseded by a later completion at the same size is outdated
+    assert oom_bound([ran(64, 1), oom(128, 2), ran(128, 3)]) is None
+    # completed then ran out of memory: at the edge, it fails some of the time
+    assert oom_bound([ran(64, 1), ran(128, 2), oom(128, 3)]) == 128
+    # an OOM below a larger completed batch is outdated
+    assert oom_bound([oom(64, 1), ran(128, 2)]) is None
+
+
+def test_cap_observed_steps_below_flaky_edge(tmp_path, monkeypatch):
+    """dimenet: 3472 ran, OOM, ran, OOM -> the largest batch that completed below it (3392)"""
+    from milabench.sizer import Sizer
+
+    rows = [(64, 25060, 1), (128, 33542, 2), (3304, 176010, 3), (3488, None, 4), (3392, 180332, 5),
+            (3472, 183274, 6), (3472, None, 7), (3472, 183160, 8), (3472, None, 9)]
+    scaling = _write_observations(tmp_path, "dimenet", rows)
+    monkeypatch.setenv("MILABENCH_SIZER_AUTO", "1")
+    monkeypatch.setenv("MILABENCH_SIZER_CONFIG", str(scaling))
+    monkeypatch.setenv("MILABENCH_SIZER_CAP_OBSERVED", "1")
+    monkeypatch.setenv("MILABENCH_SIZER_MULTIPLE", "8")
+
+    assert Sizer().auto_size("dimenet", "183359 MiB") == 3392
+
+
+def test_optimized_skips_entries_without_perf_and_oom_sizes(tmp_path, monkeypatch):
+    """optimized: the fastest batch that completed below the OOM bound; entries without perf
+    (the -nodes copies) fall back to auto sizing instead of failing on obs["perf"]"""
+    from milabench.sizer import Sizer
+
+    scaling = tmp_path / "scaling.yaml"
+    scaling.write_text(
+        "version: 2.0\n"
+        "bench:\n  observations:\n"
+        "  - {batch_size: 64, cpu: 0, memory: 60000 MiB, perf: 10.0, time: 1}\n"
+        "  - {batch_size: 96, cpu: 0, memory: 90000 MiB, perf: 12.0, time: 2}\n"
+        "  - {batch_size: 128, cpu: 0, memory: 120000 MiB, perf: 15.0, time: 3}\n"
+        "  - {batch_size: 128, oom: true, time: 4}\n"
+        "bench-nodes:\n  observations:\n"
+        "  - {batch_size: 32, cpu: 0, memory: 50000 MiB, time: 1}\n"
+        "  - {batch_size: 64, cpu: 0, memory: 95000 MiB, time: 2}\n"
+    )
+    monkeypatch.setenv("MILABENCH_SIZER_AUTO", "1")
+    monkeypatch.setenv("MILABENCH_SIZER_OPTIMIZED", "1")
+    monkeypatch.setenv("MILABENCH_SIZER_CAP_OBSERVED", "1")
+    monkeypatch.setenv("MILABENCH_SIZER_CONFIG", str(scaling))
+
+    assert Sizer().size("bench", "183359 MiB") == 96
+    assert Sizer().size("bench-nodes", "183359 MiB") == 64
