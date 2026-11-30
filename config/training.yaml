@@ -922,6 +922,12 @@ torchatari:
     --num-minibatches: "auto_batch(16)"
     --update-epochs: 4
     --num-steps: 128
-    --num-envs: auto({cpu_per_gpu}, 128)
-    --total-timesteps: 1000000
+    # Bound by the per-step overhead of the rollout, not by the GPU (B200, lynx, 2026-11-30, per GPU
+    # vs 8338 steps/s at 128 envs): --fast-rollout (no GPU sync per env) 1.51x, 512 envs 1.29x, both 2.24x.
+    # envpool's own thread count is best (14 or 28 threads per instance were slower).
+    --num-envs: 512
+    --fast-rollout: true
+    # an iteration is num-envs x num-steps = 65536 steps: the 25 iterations the early stop measures
+    # (5 skipped + 20 logged) need 1.6M
+    --total-timesteps: 4000000
     --env-id: Breakout-v5
