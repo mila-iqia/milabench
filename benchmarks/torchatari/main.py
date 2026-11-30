@@ -28,6 +28,8 @@ def make_environments(args):
             args.env_id,
             env_type="gym",
             num_envs=args.num_envs,
+            # 0: envpool's default (one thread per env, up to the number of cores)
+            num_threads=args.num_threads,
             episodic_life=True,
             reward_clip=True,
             seed=args.seed,
@@ -91,6 +93,11 @@ class Args:
     """the number of parallel game environments"""
     num_steps: int = 128
     """the number of steps to run in each environment per policy rollout"""
+    num_threads: int = 0
+    """envpool worker threads (0: envpool's default)"""
+    fast_rollout: bool = False
+    """rollout without a GPU sync per environment (done flags read once on the CPU) and with the
+    observations copied to the GPU as uint8 instead of float32"""
     anneal_lr: bool = True
     """Toggle learning rate annealing for policy and value networks"""
     gamma: float = 0.99
@@ -279,16 +286,23 @@ def main():
 
             # TRY NOT TO MODIFY: execute the game and log data.
             next_obs, reward, next_done, info = envs.step(action.cpu().numpy())
-            rewards[step] = torch.tensor(reward).to(device).view(-1)
-            next_obs, next_done = torch.Tensor(next_obs).to(device), torch.Tensor(next_done).to(device)
+            if args.fast_rollout:
+                done_np = np.asarray(next_done)
+                rewards[step] = torch.from_numpy(np.asarray(reward, dtype=np.float32)).to(device, non_blocking=True)
+                next_obs = torch.from_numpy(np.asarray(next_obs)).to(device, non_blocking=True).float()
+                next_done = torch.from_numpy(done_np.astype(np.float32)).to(device, non_blocking=True)
+                ended = np.flatnonzero(done_np & (np.asarray(info["lives"]) == 0))
+            else:
+                rewards[step] = torch.tensor(reward).to(device).view(-1)
+                next_obs, next_done = torch.Tensor(next_obs).to(device), torch.Tensor(next_done).to(device)
+                ended = [idx for idx, d in enumerate(next_done) if d and info["lives"][idx] == 0]
 
-            for idx, d in enumerate(next_done):
-                if d and info["lives"][idx] == 0:
-                    # print(f"global_step={global_step}, episodic_return={info['r'][idx]}")
-                    avg_returns.append(info["r"][idx])
-                    writer.add_scalar("charts/avg_episodic_return", np.average(avg_returns), global_step)
-                    writer.add_scalar("charts/episodic_return", info["r"][idx], global_step)
-                    writer.add_scalar("charts/episodic_length", info["l"][idx], global_step)
+            for idx in ended:
+                # print(f"global_step={global_step}, episodic_return={info['r'][idx]}")
+                avg_returns.append(info["r"][idx])
+                writer.add_scalar("charts/avg_episodic_return", np.average(avg_returns), global_step)
+                writer.add_scalar("charts/episodic_return", info["r"][idx], global_step)
+                writer.add_scalar("charts/episodic_length", info["l"][idx], global_step)
 
         # bootstrap value if not done
         with torch.no_grad():
