@@ -49,7 +49,8 @@ def make_dataloader(args, info):
         generators=generators[info.category](info),
     )
     return DataLoader(
-        data, batch_size=args.batch_size, num_workers=args.num_workers
+        data, batch_size=args.batch_size, num_workers=args.num_workers,
+        pin_memory=True, persistent_workers=args.num_workers > 0,
     )
 
 class Runner:
@@ -63,7 +64,8 @@ class Runner:
         self.batch_size = args.batch_size
         self.info = models[args.model](args)
         self.model = self.info.model.to(self.device)
-        self.optimizer = optim.Adam(self.model.parameters(), lr=args.lr)
+        # fused: one kernel for the whole update, and the GradScaler inf check stays on the device
+        self.optimizer = optim.Adam(self.model.parameters(), lr=args.lr, fused=torch.cuda.is_available())
 
         # this cause the bench to fail for one model (reformer)
         # dtype=float_dtype(args.precision)
@@ -116,7 +118,7 @@ class Runner:
         loader = observer.loader(self.loader)
     
         for data in loader:
-            data = {k: v.to(self.device) for k, v in data.items()}
+            data = {k: v.to(self.device, non_blocking=True) for k, v in data.items()}
             loss = self.step(data)
 
             observer.record_loss(loss)
