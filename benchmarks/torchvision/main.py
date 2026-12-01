@@ -7,7 +7,7 @@ import torch.nn as nn
 import torchvision.models as tvmodels
 import torchcompat.core as accelerator
 
-from benchmate.dataloader import imagenet_dataloader, dataloader_arguments, GPUNormalize
+from benchmate.dataloader import imagenet_dataloader, dataloader_arguments, GPUNormalize, GPUDecodeAugment
 from benchmate.metrics import StopProgram
 
 
@@ -177,7 +177,11 @@ def train_epoch(args, model, criterion, optimizer, loader, device, dtype, scaler
         memory_format = torch.channels_last
 
     # uint8 images from the workers, converted + normalized on the device
-    normalize = GPUNormalize(device, dtype=dtype, memory_format=memory_format)
+    if args.loader == "pytorch_gpu_decode":
+        # encoded JPEG from the workers: decoded + augmented on the device
+        normalize = GPUDecodeAugment(device, dtype=dtype, memory_format=memory_format)
+    else:
+        normalize = GPUNormalize(device, dtype=dtype, memory_format=memory_format)
 
     for inp, target in loader:
         inp = normalize(inp)

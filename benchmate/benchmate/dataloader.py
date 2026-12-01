@@ -194,6 +194,145 @@ class GPUNormalize:
         return batch.to(dtype=self.dtype, memory_format=self.memory_format)
 
 
+class _EncodedImageFolder(datasets.ImageFolder):
+    """ImageFolder returning the encoded file (uint8 1D tensor) instead of a decoded image"""
+
+    def __getitem__(self, index):
+        from torchvision.io import read_file
+
+        path, target = self.samples[index]
+        return read_file(path), target
+
+
+def _collate_encoded(batch):
+    """-> (encoded images, (heights, widths)), targets; the sizes are read here, in the worker"""
+    images, targets = zip(*batch)
+    sizes = [GPUDecodeAugment._jpeg_size(img) for img in images]
+    return (list(images), sizes), torch.tensor(targets)
+
+
+class GPUDecodeAugment:
+    """Decode a batch of JPEG on the GPU (nvjpeg) and apply the train augmentation there.
+
+    Same augmentation as image_transforms: RandomResizedCrop(224) (scale 0.08-1, ratio 3/4-4/3,
+    bilinear) + RandomHorizontalFlip + Normalize; the crops of the whole batch are resampled in one
+    roi_align kernel instead of one resize per image on the CPU.
+    """
+
+    def __init__(self, device, dtype=torch.float, memory_format=torch.contiguous_format, size=224):
+        self.device = device
+        self.size = size
+        self.normalize = GPUNormalize(device, dtype=dtype, memory_format=memory_format)
+
+    def crop_boxes(self, heights, widths, tries=10):
+        """RandomResizedCrop.get_params for a whole batch, vectorized (same distribution)
+
+        Returns [n, 5] boxes (batch index, x1, y1, x2, y2) for roi_align.
+        """
+        import math
+
+        n = len(heights)
+        h = torch.tensor(heights, dtype=torch.float).view(n, 1)
+        w = torch.tensor(widths, dtype=torch.float).view(n, 1)
+        area = h * w
+
+        scale = torch.empty(n, tries).uniform_(0.08, 1.0)
+        log_ratio = torch.empty(n, tries).uniform_(math.log(3 / 4), math.log(4 / 3))
+        target_area = area * scale
+        ratio = torch.exp(log_ratio)
+        cw = torch.round(torch.sqrt(target_area * ratio))
+        ch = torch.round(torch.sqrt(target_area / ratio))
+        valid = (cw > 0) & (ch > 0) & (cw <= w) & (ch <= h)
+
+        # first valid try, like the loop of get_params
+        first = torch.argmax(valid.int(), dim=1, keepdim=True)
+        any_valid = valid.any(dim=1)
+        cw = cw.gather(1, first).squeeze(1)
+        ch = ch.gather(1, first).squeeze(1)
+        h, w = h.squeeze(1), w.squeeze(1)
+
+        # fallback: central crop (ratio clamped to [3/4, 4/3])
+        in_ratio = w / h
+        fb_w = torch.where(in_ratio < 3 / 4, w, torch.where(in_ratio > 4 / 3, torch.round(h * 4 / 3), w))
+        fb_h = torch.where(in_ratio < 3 / 4, torch.round(w / (3 / 4)), h)
+        cw = torch.where(any_valid, cw, fb_w)
+        ch = torch.where(any_valid, ch, fb_h)
+
+        top = torch.where(any_valid, torch.floor(torch.rand(n) * (h - ch + 1)), torch.round((h - ch) / 2))
+        left = torch.where(any_valid, torch.floor(torch.rand(n) * (w - cw + 1)), torch.round((w - cw) / 2))
+
+        idx = torch.arange(n, dtype=torch.float)
+        return torch.stack([idx, left, top, left + cw, top + ch], dim=1)
+
+    def __call__(self, batch, chunk=512):
+        """batch: (encoded images, sizes) from _collate_encoded"""
+        from torchvision.io import decode_jpeg, ImageReadMode
+        from torchvision.ops import roi_align
+
+        encoded, sizes = batch
+        boxes = self.crop_boxes(*zip(*sizes)).to(self.device, non_blocking=True)
+
+        outs = []
+        # chunks: the decoded images are bigger than the crops, keep the extra memory small
+        for start in range(0, len(encoded), chunk):
+            images = decode_jpeg(encoded[start:start + chunk], device=self.device, mode=ImageReadMode.RGB)
+            b = boxes[start:start + chunk].clone()
+            b[:, 0] -= start
+            if len({tuple(img.shape) for img in images}) == 1:
+                # one kernel for the chunk (FakeImageNet: every image has the same size)
+                outs.append(roi_align(torch.stack(images).float(), b, output_size=self.size,
+                                      spatial_scale=1.0, sampling_ratio=2, aligned=True))
+            else:
+                b[:, 0] = 0
+                outs.extend(
+                    roi_align(img.unsqueeze(0).float(), b[k:k + 1], output_size=self.size,
+                              spatial_scale=1.0, sampling_ratio=2, aligned=True)
+                    for k, img in enumerate(images)
+                )
+            del images
+        out = torch.cat(outs)
+
+        flip = torch.rand(out.shape[0], device=self.device) < 0.5
+        out = torch.where(flip.view(-1, 1, 1, 1), out.flip(3), out)
+
+        # out holds float values in [0, 255]: same normalization as the uint8 path
+        n = self.normalize
+        out = torch.addcmul(n.shift, out, n.scale)
+        return out.to(dtype=n.dtype, memory_format=n.memory_format)
+
+    @staticmethod
+    def _jpeg_size(data):
+        """(height, width) from the JPEG header (SOFn marker), without decoding"""
+        buf = data[:4096].numpy().tobytes() if hasattr(data, "numpy") else bytes(data[:4096])
+        i = 2
+        while i < len(buf):
+            if buf[i] != 0xFF:
+                i += 1
+                continue
+            marker = buf[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                h = (buf[i + 5] << 8) | buf[i + 6]
+                w = (buf[i + 7] << 8) | buf[i + 8]
+                return h, w
+            seg = (buf[i + 2] << 8) | buf[i + 3]
+            i += 2 + seg
+        raise ValueError("not a JPEG")
+
+
+def pytorch_gpu_decode(folder, batch_size, num_workers, epochs=60):
+    """The workers only read the files, decoding + augmentation run on the GPU (GPUDecodeAugment)"""
+    train = _EncodedImageFolder(folder)
+    sampler = CyclingShuffleSampler(train, num_samples=len(train) * epochs)
+    return torch.utils.data.DataLoader(
+        train,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        sampler=sampler,
+        collate_fn=_collate_encoded,
+        prefetch_factor=4 if num_workers > 0 else None,
+    )
+
+
 def image_transforms():
     normalize = transforms.Normalize(
         mean=IMAGENET_MEAN, std=IMAGENET_STD
@@ -298,7 +437,7 @@ def dataloader_arguments(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--loader",
         type=str,
-        help="Dataloader implementation (dali, pytorch, synthetic_fixed, synthetic_random)",
+        help="Dataloader implementation (dali, pytorch, pytorch_gpu_decode, synthetic_fixed, synthetic_random)",
         default="pytorch",
     )
     parser.add_argument(
@@ -337,6 +476,11 @@ def imagenet_dataloader(args, model, rank=0, world_size=1, uint8=False):
         )
 
     folder = os.path.join(data_folder(args), "train")
+
+    if args.loader == "pytorch_gpu_decode":
+        # batches of (encoded images, sizes): decode + augment them with GPUDecodeAugment
+        assert world_size == 1, "pytorch_gpu_decode: single process only"
+        return pytorch_gpu_decode(folder, args.batch_size, args.num_workers)
 
     if args.loader == "dali":
         return dali(folder, args.batch_size, args.num_workers, rank, world_size)

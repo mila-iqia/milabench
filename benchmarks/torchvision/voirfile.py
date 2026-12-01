@@ -42,7 +42,8 @@ def instrument_main(ov, options: Config):
     observer = BenchObserver(
         accelerator.Event, 
         earlystop=options.stop + options.skip,
-        batch_size_fn=lambda x: len(x[0]),
+        # the targets: the inputs can be a (encoded images, sizes) tuple (pytorch_gpu_decode)
+        batch_size_fn=lambda x: len(x[1]),
         raise_stop_program=True
     )
 
