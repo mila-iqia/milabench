@@ -181,6 +181,8 @@ _convnext_large-base:
   argv:
     --model: convnext_large
     --batch-size: "auto_batch(128)"
+    # NHWC: the Permute around every block's LayerNorm + Linear becomes free (no copies)
+    --optim: channel_last
   voir:
     options:
       stop: 60
@@ -221,6 +223,7 @@ regnet_y_128gf:
   argv:
     --model: regnet_y_128gf
     --batch-size: "auto_batch(64)"
+    --optim: channel_last
 
 _bert-base:
   inherits: _hf
