@@ -152,9 +152,51 @@ def pytorch_fakedataset(folder, batch_size, num_workers):
     )
 
 
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+
+
+def image_transforms_uint8():
+    """Same augmentation as image_transforms, without ToTensor + Normalize.
+
+    The workers return uint8 CHW tensors: 4x less to pin and copy to the GPU, and the float
+    conversion + normalization (2 full passes over the image on the CPU) run on the GPU
+    instead, see GPUNormalize.
+    """
+    return transforms.Compose(
+        [
+            transforms.RandomResizedCrop(224),
+            transforms.RandomHorizontalFlip(),
+            transforms.PILToTensor(),
+        ]
+    )
+
+
+class GPUNormalize:
+    """uint8 NCHW batch (from image_transforms_uint8) -> normalized float batch on the device.
+
+    Equivalent to ToTensor + Normalize, applied to the whole batch in a few fused kernels.
+    """
+
+    def __init__(self, device, dtype=torch.float, memory_format=torch.contiguous_format):
+        self.device = device
+        self.dtype = dtype
+        self.memory_format = memory_format
+        mean = torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1) * 255
+        std = torch.tensor(IMAGENET_STD, device=device).view(1, 3, 1, 1) * 255
+        self.scale = (1.0 / std)
+        self.shift = (-mean / std)
+
+    def __call__(self, batch):
+        batch = batch.to(self.device, non_blocking=True)
+        if batch.dtype == torch.uint8:
+            batch = torch.addcmul(self.shift, batch.float(), self.scale)
+        return batch.to(dtype=self.dtype, memory_format=self.memory_format)
+
+
 def image_transforms():
     normalize = transforms.Normalize(
-        mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+        mean=IMAGENET_MEAN, std=IMAGENET_STD
     )
     data_transforms = transforms.Compose(
         [
@@ -202,8 +244,8 @@ class CyclingShuffleSampler(torch.utils.data.Sampler):
         return self.num_samples
 
 
-def pytorch(folder, batch_size, num_workers, distributed=False, epochs=60, rank=None, world_size=None):
-    train = datasets.ImageFolder(folder, image_transforms())
+def pytorch(folder, batch_size, num_workers, distributed=False, epochs=60, rank=None, world_size=None, uint8=False):
+    train = datasets.ImageFolder(folder, image_transforms_uint8() if uint8 else image_transforms())
 
     kwargs = {"shuffle": True}
     if distributed:
@@ -281,7 +323,8 @@ def data_folder(args):
     return args.data
 
 
-def imagenet_dataloader(args, model, rank=0, world_size=1):
+def imagenet_dataloader(args, model, rank=0, world_size=1, uint8=False):
+    """uint8=True: the "pytorch" loader yields uint8 images, normalize them with GPUNormalize"""
     if args.loader == "synthetic_random":
         return synthetic(model=model, batch_size=args.batch_size, fixed_batch=False)
 
@@ -298,8 +341,8 @@ def imagenet_dataloader(args, model, rank=0, world_size=1):
     if args.loader == "dali":
         return dali(folder, args.batch_size, args.num_workers, rank, world_size)
 
-    return pytorch(folder, args.batch_size, args.num_workers, 
-                   distributed=world_size > 1, rank=rank, world_size=world_size)
+    return pytorch(folder, args.batch_size, args.num_workers,
+                   distributed=world_size > 1, rank=rank, world_size=world_size, uint8=uint8)
 
 
 
