@@ -182,14 +182,13 @@ def train_epoch(args, model, criterion, optimizer, loader, device, dtype, scaler
 
     # uint8 images from the workers, converted + normalized on the device
     if args.loader == "pytorch_gpu_decode":
-        # encoded JPEG from the workers: decoded + augmented on the device
-        normalize = GPUDecodeAugment(device, dtype=dtype, memory_format=memory_format)
+        # encoded JPEG from the workers: decoded + augmented on the device, a few batches ahead
+        batches = GPUDecodeAugment(device, dtype=dtype, memory_format=memory_format).prefetch(loader)
     else:
         normalize = GPUNormalize(device, dtype=dtype, memory_format=memory_format)
+        batches = ((normalize(inp), target.to(device, non_blocking=True)) for inp, target in loader)
 
-    for inp, target in loader:
-        inp = normalize(inp)
-        target = target.to(device, non_blocking=True)
+    for inp, target in batches:
         optimizer.zero_grad(set_to_none=True)
 
         with scaling(scaler is not None, dtype):

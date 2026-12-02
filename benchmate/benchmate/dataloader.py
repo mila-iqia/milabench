@@ -304,6 +304,48 @@ class GPUDecodeAugment:
         out = torch.addcmul(n.shift, out, n.scale)
         return out.to(dtype=n.dtype, memory_format=n.memory_format)
 
+    def prefetch(self, loader, threads=3):
+        """Yield (images, targets) on the device, `threads` batches decoded ahead.
+
+        nvjpeg does the Huffman decoding on the host, ~0.2 ms per image on one thread: in the
+        main thread it caps a GPU at ~5000 img/s. The torch ops release the GIL, so a few
+        threads decode several batches at once, each on its own stream, while the GPU trains.
+        """
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+
+        streams = [torch.cuda.Stream(self.device) for _ in range(threads)]
+
+        def work(k, batch):
+            inp, target = batch
+            stream = streams[k % threads]
+            with torch.cuda.stream(stream):
+                out = self(inp)
+                target = target.to(self.device, non_blocking=True)
+                done = torch.cuda.Event()
+                done.record(stream)
+            return out, target, done, stream
+
+        pending = deque()
+        with ThreadPoolExecutor(threads) as pool:
+            for k, batch in enumerate(loader):
+                pending.append(pool.submit(work, k, batch))
+                if len(pending) < threads:
+                    continue
+                yield self._take(pending.popleft())
+            while pending:
+                yield self._take(pending.popleft())
+
+    @staticmethod
+    def _take(future):
+        out, target, done, stream = future.result()
+        main = torch.cuda.current_stream()
+        main.wait_event(done)
+        # allocated on the side stream, used on the main one: keep the memory until it is done
+        out.record_stream(main)
+        target.record_stream(main)
+        return out, target
+
     @staticmethod
     def _jpeg_size(data):
         """(height, width) from the JPEG header (SOFn marker), without decoding"""
