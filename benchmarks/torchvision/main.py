@@ -62,6 +62,10 @@ def model_optimizer(args, model, device):
         model = torch.jit.trace(model, input)
         return model, model.parameters()
 
+    if "compile" in args.optim:
+        # inductor: fuses the elementwise ops (norms, activations, layer scale) around the matmuls / convs
+        return torch.compile(model), model.parameters()
+
     if "inductor" in args.optim:
         from functorch import make_functional_with_buffers
         from functorch.compile import make_boxed_func
@@ -98,7 +102,7 @@ def _main():
         type=str, 
         default="",
         nargs="+",
-        choices=["trace", "inductor", "script", "channel_last"],
+        choices=["trace", "inductor", "script", "channel_last", "compile"],
         help="Optimization to enable",
     )
     parser.add_argument(
