@@ -20,7 +20,7 @@ class Template(Package):
         # Return a dict of environment variables for prepare_script and
         # main_script.
         env = super().make_env()
-        env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "False"
+        env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "true"
         env["BENCHMATE_TORCHMEM"] = "0"
         env["BENCHMATE_JAXMEM"] = "1"
         return env

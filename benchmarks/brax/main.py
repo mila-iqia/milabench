@@ -11,7 +11,9 @@ import os
 
 from giving import give, given
 
-os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "False"
+# preallocate the XLA arena (default 75%): no allocator growth while training; torch
+# (imported for its libs) does not allocate on the GPU here
+os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "true"
 
 import torch  # This is a bit of a trick to make jax use torch's packaged libs
 from benchmate.jax_compat import ensure_device_put_compat
