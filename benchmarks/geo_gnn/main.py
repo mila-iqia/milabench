@@ -164,6 +164,7 @@ def main():
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
+        pin_memory=True,
         **dataloader_kwargs,
     )
 
@@ -175,7 +176,8 @@ def main():
     # set up optimizer
     # different learning rate for different part of GNN
     model_param_group = [{"params": model.parameters(), "lr": args.lr}]
-    optimizer = optim.Adam(model_param_group, lr=args.lr, weight_decay=0)
+    # fused: one kernel for the whole update (the steps are tiny, launch bound)
+    optimizer = optim.Adam(model_param_group, lr=args.lr, weight_decay=0, fused=torch.cuda.is_available())
 
     lr_scheduler = None
     lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs)
@@ -186,7 +188,7 @@ def main():
     model.train()  # No eval ever.
     for epoch in range(1, args.epochs + 1):
         for step, batch in enumerate(loader):
-            batch = batch.to(device)
+            batch = batch.to(device, non_blocking=True)
 
             if args.use3d:
                 molecule_repr = model(z=batch.z, pos=batch.pos, batch=batch.batch)
@@ -208,7 +210,7 @@ def main():
 
             loss = criterion(pred, y)
 
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
 
