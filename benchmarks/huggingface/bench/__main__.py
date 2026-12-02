@@ -71,6 +71,11 @@ class Runner:
         # dtype=float_dtype(args.precision)
         self.model, self.optimizer = accelerator.optimize(self.model, optimizer=self.optimizer)
 
+        if args.compile:
+            # inductor: fuses the attention-free elementwise work (bias, gelu, dropout, layernorm,
+            # residual adds) that dominates these models at their batch sizes
+            self.model = torch.compile(self.model)
+
         if hasattr(self.info, "dataloader"):
             self.loader = self.info.dataloader
         else:
@@ -188,6 +193,9 @@ def parser():
         choices=["fp16", "fp32", "tf32", "tf32-fp16", "bf16"],
         default="fp32",
         help="Precision configuration",
+    )
+    parser.add_argument(
+        "--compile", action="store_true", default=False, help="torch.compile the model"
     )
     parser.add_argument(
         "--num-workers",
