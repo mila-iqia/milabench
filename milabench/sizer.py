@@ -25,7 +25,8 @@ gpu_name_to_file = {
     "AMD Instinct MI325 OAM": "MI325",
     "AMD Instinct MI355 OAM": "MI355X",
     "NVIDIA H100 80GB HBM3": "H100",
-    "NVIDIA L40S": "L40S"
+    "NVIDIA L40S": "L40S",
+    "NVIDIA RTX PRO 6000 Blackwell Server Edition": "RTXPRO6000",
 }
 
 
