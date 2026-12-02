@@ -270,10 +270,11 @@ class FluxBenchmark(InferenceBenchmark):
             for model in models:
                 pass
 
-        # pipeline.transformer.to(memory_format=torch.channels_last)
-        # pipeline.vae.to(memory_format=torch.channels_last)
-        # pipeline.transformer.enable_forward_chunking(chunk_size=1, dim=1)
-        # torch.compile(pipeline.)
+        # fixed shapes (resolution, batch size) and 50 denoising steps per batch: the compiled
+        # transformer is reused 50x per batch, inductor fuses its norms / modulations / RoPE
+        pipe.transformer = torch.compile(pipe.transformer)
+        # NHWC VAE decode (convolutions)
+        pipe.vae.to(memory_format=torch.channels_last)
 
         # save some VRAM by offloading the model to CPU. Remove this if you have enough GPU power
         # pipe.enable_model_cpu_offload()
