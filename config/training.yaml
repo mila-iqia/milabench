@@ -126,8 +126,9 @@ resnet50:
     --model: resnet50
     --batch-size: "auto_batch(256)"
     --num-workers: "auto({n_worker}, 8)"
-    # JPEG decode + augmentation on the GPU (nvjpeg): the CPU decode capped the B200 at ~2.5k img/s
-    --loader: pytorch_gpu_decode
+    # pytorch_gpu_decode (nvjpeg decode + augmentation on the GPU) is faster at bs 256 (~4450 vs
+    # ~3080 img/s/GPU true throughput) but runs out of memory at the resized batch size (4296)
+    --loader: pytorch
     --optim: channel_last
   
 resnet50-noio:
