@@ -458,12 +458,12 @@ dinov2-giant-single:
       skip: 15
   argv:
     - --config-file 
-    - "{benchmark_folder}/src/dinov2/configs/train/vitg14.yaml"
+    - "{benchmark_folder}/vitg14_bf16.yaml"
     # THOSE NEED TO BE LAST
     - train.dataset_path=ImageNet:split=TRAIN:root={milabench_data}/FakeImageNet:extra={milabench_data}/FakeImageNet
     - train.batch_size_per_gpu=auto_batch(32)
     - train.saveckp_freq=999999
-    - train.num_workers=10
+    - train.num_workers=12
 
 dinov2-giant-gpus:
   inherits: _dinov2
@@ -474,12 +474,12 @@ dinov2-giant-gpus:
     n: 1
   argv:
     - --config-file
-    - "{benchmark_folder}/src/dinov2/configs/train/vitg14.yaml"
+    - "{benchmark_folder}/vitg14_bf16.yaml"
     # THOSE NEED TO BE LAST
     - train.dataset_path=ImageNet:split=TRAIN:root={milabench_data}/FakeImageNet:extra={milabench_data}/FakeImageNet
     - train.batch_size_per_gpu=auto_batch(32)
     - train.saveckp_freq=999999
-    - train.num_workers=10
+    - train.num_workers=12
 
 dinov2-giant-nodes:
   plan:
