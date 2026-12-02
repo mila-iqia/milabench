@@ -12,7 +12,7 @@ import torch.nn.functional as F
 import lightning as L
 import torchvision.models as torchvision_models
 
-from benchmate.dataloader import imagenet_dataloader, dataloader_arguments
+from benchmate.dataloader import imagenet_dataloader, dataloader_arguments, GPUNormalize
 from benchmate.toggles import get_observation_count
 
 
@@ -25,6 +25,14 @@ class TorchvisionLightning(L.LightningModule):
         super().__init__()
         self.model = model
         self.criterion = criterion()
+        self.normalize = None
+
+    def on_after_batch_transfer(self, batch, dataloader_idx):
+        # uint8 images from the workers: converted + normalized on the device, NHWC like the model
+        x, y = batch
+        if self.normalize is None:
+            self.normalize = GPUNormalize(x.device, dtype=torch.float, memory_format=torch.channels_last)
+        return self.normalize(x), y
 
     def training_step(self, batch, batch_idx):
         x, y = batch
@@ -33,7 +41,8 @@ class TorchvisionLightning(L.LightningModule):
         return loss
 
     def configure_optimizers(self):
-        optimizer = torch.optim.Adam(self.parameters(), lr=1e-3)
+        # fused: one kernel for the whole update
+        optimizer = torch.optim.Adam(self.parameters(), lr=1e-3, fused=torch.cuda.is_available())
         return optimizer
 
 
@@ -72,7 +81,10 @@ def main():
     )
     dataloader_arguments(parser)
     args = parser.parse_args()
-    model = getattr(torchvision_models, args.model)()
+    # NHWC: cuDNN's fastest convolutions on tensor cores, no layout transposes
+    model = getattr(torchvision_models, args.model)().to(memory_format=torch.channels_last)
+    # fixed input shapes: let cuDNN pick the fastest convolution algorithms
+    torch.backends.cudnn.benchmark = True
 
     import torchcompat.core as accelerator
   
@@ -85,7 +97,7 @@ def main():
     accelerator.set_enable_tf32(True)
 
     observer, monitor = prepare_voir()
-    loader = observer.loader(imagenet_dataloader(args, model, rank, world_size))
+    loader = observer.loader(imagenet_dataloader(args, model, rank, world_size, uint8=True))
 
     # train model
     trainer = L.Trainer(
