@@ -6,9 +6,7 @@
 
 import os
 
-# preallocate the XLA arena (default 75%): no allocator growth while training; torch
-# (imported for its libs) does not allocate on the GPU here
-os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "true"
+os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "False"
 
 import argklass
 import torch  # This is a bit of a trick to make jax use torch's packaged libs
