@@ -629,7 +629,8 @@ llm-lora-mp-gpus:
     batch_size=auto_batch(8): true
     gradient_accumulation_steps=1: true
     device={device_name}: true
-    # no compile=True: under FSDP it was slower (std -6% lora, -23% full) and very noisy
+    # torchtune compile: -6% at the std batch (noisy) but +17% at the resized batch
+    compile=True: true
   
 llm-full-mp-gpus:
   voir:
