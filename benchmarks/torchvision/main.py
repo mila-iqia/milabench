@@ -102,8 +102,8 @@ def _main():
         type=str, 
         default="",
         nargs="+",
-        choices=["trace", "inductor", "script", "channel_last", "compile"],
-        help="Optimization to enable",
+        help="Optimization to enable (trace, inductor, script, channel_last, compile; "
+             "comma separated values too: milabench passes a list as one a,b token)",
     )
     parser.add_argument(
         "--model", type=str, help="torchvision model name", required=True
@@ -152,6 +152,10 @@ def _main():
     )
 
     args = parser.parse_args()
+    args.optim = [o for opt in args.optim for o in opt.split(",") if o]
+    for o in args.optim:
+        if o not in ("trace", "inductor", "script", "channel_last", "compile"):
+            parser.error(f"unknown --optim {o}")
 
     if args.iobench:
         iobench(args)
