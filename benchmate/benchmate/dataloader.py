@@ -487,6 +487,8 @@ def pytorch(folder, batch_size, num_workers, distributed=False, epochs=60, rank=
         batch_size=batch_size,
         num_workers=num_workers,
         pin_memory=True,
+        # the epochs loops (DDP) would restart the workers otherwise
+        persistent_workers=num_workers > 0,
         **kwargs,
     )
 

@@ -19,7 +19,7 @@ import torchvision.models as torchvision_models
 
 from benchmate.metrics import StopProgram
 from benchmate.observer import BenchObserver
-from benchmate.dataloader import imagenet_dataloader, dataloader_arguments
+from benchmate.dataloader import imagenet_dataloader, dataloader_arguments, GPUNormalize
 from benchmate.monitor import multigpu_monitor, rank0_torchmem_monitor
 
 import torchcompat.core as accelerator
@@ -67,6 +67,8 @@ class Trainer:
         self.optimizer = optimizer
         # self.model = FSDP(model, device_id=self.device)
         self.model = DDP(model, device_ids=[self.device])
+        # uint8 images from the workers: converted + normalized on the device, NHWC like the model
+        self.normalize = GPUNormalize(self.device, dtype=torch.float, memory_format=torch.channels_last)
         self.world_size = world_size
 
     def print(self, *args, **kwargs):
@@ -75,7 +77,7 @@ class Trainer:
 
     def _run_batch(self, source, targets):
         with accelerator.amp.autocast(dtype=torch.bfloat16):
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
             output = self.model(source)
             loss = F.cross_entropy(output, targets)
 
@@ -90,8 +92,8 @@ class Trainer:
     def _run_epoch(self, epoch):
         self.train_data.sampler.set_epoch(epoch)
         for source, targets in self.train_data:
-            source = source.to(self.device)
-            targets = targets.to(self.device)
+            source = self.normalize(source)
+            targets = targets.to(self.device, non_blocking=True)
 
             self._run_batch(source, targets)
 
@@ -113,13 +115,14 @@ def image_transforms():
     return data_transforms
 
 def prepare_dataloader(args, model, rank, world_size):
-    return imagenet_dataloader(args, model, rank, world_size)
+    return imagenet_dataloader(args, model, rank, world_size, uint8=True)
 
 
 def load_train_objs(args):
-    model = getattr(torchvision_models, args.model)()
-
-    optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+    # NHWC: cuDNN's fastest convolutions on tensor cores, no layout transposes
+    model = getattr(torchvision_models, args.model)().to(memory_format=torch.channels_last)
+    # fused: one kernel for the whole update
+    optimizer = torch.optim.SGD(model.parameters(), lr=1e-3, fused=accelerator.device_type == "cuda")
 
     return model, optimizer
 
@@ -129,6 +132,8 @@ def worker_main(rank: int, world_size: int, args):
         print(f">>> rank: {rank}")
 
         ddp_setup(rank, world_size)
+        # fixed input shapes: let cuDNN pick the fastest convolution algorithms
+        torch.backends.cudnn.benchmark = True
 
         model, optimizer = load_train_objs(args)
 
