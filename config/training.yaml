@@ -538,6 +538,8 @@ llm-lora-single:
     batch_size=auto_batch(8): true
     gradient_accumulation_steps=8: true
     device={device_name}: true
+    # torchtune: compile the decoder layers + chunked loss (faster, less memory)
+    compile=True: true
 
 
 llm-lora-ddp-gpus:
@@ -565,6 +567,8 @@ llm-lora-ddp-gpus:
     batch_size=auto_batch(8): true
     gradient_accumulation_steps=8: true
     device={device_name}: true
+    # torchtune: compile the decoder layers + chunked loss (faster, less memory)
+    compile=True: true
 
 
 
@@ -625,6 +629,8 @@ llm-lora-mp-gpus:
     batch_size=auto_batch(8): true
     gradient_accumulation_steps=1: true
     device={device_name}: true
+    # torchtune: compile the decoder layers + chunked loss (faster, less memory)
+    compile=True: true
   
 llm-full-mp-gpus:
   voir:
@@ -658,6 +664,10 @@ llm-full-mp-gpus:
     batch_size=auto_batch(2): true
     gradient_accumulation_steps=1: true
     device={device_name}: true
+    # torchtune: compile the decoder layers + chunked loss (faster, less memory)
+    compile=True: true
+    # fused AdamW: one kernel per parameter group instead of a foreach chain
+    optimizer.fused=True: true
   
 llm-full-mp-nodes:
   url: https://huggingface.co/meta-llama/Llama-3.1-70B
