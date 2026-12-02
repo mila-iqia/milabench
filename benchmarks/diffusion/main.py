@@ -186,6 +186,8 @@ def train(observer, args: Arguments):
     unet, optimizer, loader, lr_scheduler = accelerator.prepare(
         unet, optimizer, loader, lr_scheduler
     )
+    # inductor: fuses the norms, activations and attention glue around the UNet convolutions
+    unet = torch.compile(unet)
 
     encoder.to(accelerator.device, dtype=weight_dtype)
     vae.to(accelerator.device, dtype=weight_dtype)
