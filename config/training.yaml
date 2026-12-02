@@ -784,7 +784,8 @@ recursiongfn:
 
   argv:
     --batch_size: "auto_batch(128)"
-    --num_workers: "auto({n_worker}, 8)"
+    # trajectory sampling runs in the workers (CPU bound): 12 of the 14 cores per GPU
+    --num_workers: "auto({n_worker}, 12)"
     --num_steps: 100
     --layer_width: 128
     --num_layers: 4
