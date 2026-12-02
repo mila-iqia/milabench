@@ -204,14 +204,44 @@ class _EncodedImageFolder(datasets.ImageFolder):
         return read_file(path), target
 
 
+def _cpu_decode_fraction():
+    import os
+    return float(os.environ.get("BENCHMATE_CPU_DECODE_FRACTION", "0.4"))
+
+
+def _cpu_decode_augment(data, size=224):
+    """Same augmentation as GPUDecodeAugment, done in the worker: -> uint8 [3, size, size]"""
+    from torchvision.io import decode_jpeg, ImageReadMode
+    import torchvision.transforms.v2.functional as F
+
+    img = decode_jpeg(data, mode=ImageReadMode.RGB)
+    top, left, h, w = transforms.RandomResizedCrop.get_params(img, scale=(0.08, 1.0), ratio=(3 / 4, 4 / 3))
+    img = F.resized_crop(img, top, left, h, w, [size, size], antialias=True)
+    if torch.rand(1).item() < 0.5:
+        img = F.horizontal_flip(img)
+    return img
+
+
 def _collate_encoded(batch):
-    """-> (encoded images, (heights, widths)), targets; the sizes are read here, in the worker"""
+    """-> (flat encoded, lengths, (heights, widths), cpu images), targets
+
+    nvjpeg on the GPU caps at ~4500 img/s per process (host side Huffman decoding, serialized),
+    the CPU workers have spare cores: the workers decode + augment the first part of the batch
+    (BENCHMATE_CPU_DECODE_FRACTION), the GPU decodes the rest. Targets keep the batch order.
+    """
     images, targets = zip(*batch)
-    sizes = [GPUDecodeAugment._jpeg_size(img) for img in images]
+    k = int(round(len(images) * _cpu_decode_fraction()))
+    if k > 0:
+        cpu = torch.stack([_cpu_decode_augment(img) for img in images[:k]])
+    else:
+        cpu = torch.empty(0, 3, 224, 224, dtype=torch.uint8)
+    rest = images[k:]
+    sizes = [GPUDecodeAugment._jpeg_size(img) for img in rest]
     # one flat buffer: a list of tensors costs one shared-memory fd per image between the
     # worker and the main process, enough to run out of fds (EBADF) at a large batch size
-    lengths = torch.tensor([len(img) for img in images])
-    return (torch.cat(images), lengths, sizes), torch.tensor(targets)
+    lengths = torch.tensor([len(img) for img in rest], dtype=torch.long)
+    flat = torch.cat(rest) if rest else torch.empty(0, dtype=torch.uint8)
+    return (flat, lengths, sizes, cpu), torch.tensor(targets)
 
 
 class GPUDecodeAugment:
@@ -272,7 +302,11 @@ class GPUDecodeAugment:
         from torchvision.io import decode_jpeg, ImageReadMode
         from torchvision.ops import roi_align
 
-        flat, lengths, sizes = batch
+        flat, lengths, sizes, cpu = batch
+        cpu = cpu.to(self.device, non_blocking=True).float()
+        if len(lengths) == 0:
+            n = self.normalize
+            return torch.addcmul(n.shift, cpu, n.scale).to(dtype=n.dtype, memory_format=n.memory_format)
         encoded = list(torch.split(flat, lengths.tolist()))
         boxes = self.crop_boxes(*zip(*sizes)).to(self.device, non_blocking=True)
 
@@ -298,6 +332,8 @@ class GPUDecodeAugment:
 
         flip = torch.rand(out.shape[0], device=self.device) < 0.5
         out = torch.where(flip.view(-1, 1, 1, 1), out.flip(3), out)
+        # images decoded + augmented by the workers first: same order as the targets
+        out = torch.cat([cpu, out])
 
         # out holds float values in [0, 255]: same normalization as the uint8 path
         n = self.normalize
