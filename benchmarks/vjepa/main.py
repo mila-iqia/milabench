@@ -339,11 +339,7 @@ def _main(args, resume_preempt=False):
         eps=eps)
     # bf16 needs no loss scaling: skip the GradScaler unscale_ + inf check (a host sync) every step
     use_scaler = mixed_precision and dtype == torch.float16
-    # fused AdamW (init_opt, in the jepa clone, builds the default foreach one)
-    if torch.cuda.is_available():
-        for group in optimizer.param_groups:
-            group["fused"] = True
-            group["foreach"] = False
+    # (fused AdamW: -32% at the resized batch on 8 GPUs, at the memory limit; kept foreach)
     
     if os.getenv("RANK", -1) != -1:
         encoder = DistributedDataParallel(encoder, static_graph=True)

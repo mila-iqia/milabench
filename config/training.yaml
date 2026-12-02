@@ -768,8 +768,8 @@ dimenet:
     --use3d: True
     --batch-size: "auto_batch(16)"
     --epochs: 80
-    # PyG collation of the batches off the training process (0 workers: on the critical path)
-    --num-workers: "auto({n_worker}, 4)"
+    # (4 workers: -25%, shipping the small PyG batches between processes costs more than collating)
+    --num-workers: "auto({n_worker}, 0)"
     --root: "{milabench_data}"
 
 recursiongfn:
