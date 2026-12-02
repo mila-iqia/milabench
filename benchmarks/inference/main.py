@@ -134,10 +134,14 @@ class WhisperBenchmark(InferenceBenchmark):
         )
 
     def dataloader(self, dataset, args):
+        # the FLAC decode + resampling to 16 kHz (Audio cast) run in __getitem__: off the main
+        # process (0 workers: on the critical path of every batch)
         return DataLoader(
             dataset,
             batch_size=args.batch_size,
-            num_workers=0,
+            num_workers=4,
+            persistent_workers=True,
+            prefetch_factor=2,
             pin_memory=True,
             collate_fn=self.collate,
         )
@@ -160,12 +164,15 @@ class WhisperBenchmark(InferenceBenchmark):
 
             # Whisper encoder requires fixed 3000 mel frames (30s); padding=True
             # only pads to the longest clip in the batch.
+            # device: the log-mel spectrogram (STFT) is computed with torch on the GPU instead of
+            # numpy on one CPU core
             inputs = processor(
                 audio,
                 return_tensors="pt",
                 padding="max_length",
                 return_attention_mask=True,
                 sampling_rate=16_000,
+                device=str(device),
             )
 
             generate_inputs = {
