@@ -61,6 +61,8 @@ def models(accelerator, args: Arguments):
     vae.requires_grad_(False)
     encoder.requires_grad_(False)
     unet.train()
+    # NHWC: the UNet is mostly convolutions, cuDNN runs them fastest in channels_last
+    unet.to(memory_format=torch.channels_last)
 
     # Move text_encode and vae to gpu and cast to weight_dtype
     encoder.to(accelerator.device, dtype=torch.bfloat16)
@@ -143,11 +145,14 @@ def dataset(accelerator, args: Arguments):
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         persistent_workers=True,
+        pin_memory=True,
     )
 
 
 def train(observer, args: Arguments):
     weight_dtype = torch.bfloat16
+    # fixed input shapes: let cuDNN pick the fastest convolution algorithms
+    torch.backends.cudnn.benchmark = True
 
     accelerator = Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
@@ -164,6 +169,8 @@ def train(observer, args: Arguments):
         betas=(args.adam_beta1, args.adam_beta2),
         weight_decay=args.adam_weight_decay,
         eps=args.adam_epsilon,
+        # fused: one kernel for the whole update
+        fused=torch.cuda.is_available(),
     )
 
     max_train_steps = args.epochs * math.ceil(len(loader) / args.gradient_accumulation_steps)
@@ -186,7 +193,9 @@ def train(observer, args: Arguments):
     for epoch in range(0, args.epochs):
 
         for step, batch in enumerate(observer.iterate(loader)):
-            latents = vae.encode(batch["pixel_values"].to(weight_dtype)).latent_dist.sample()
+            # frozen VAE + text encoder: no autograd bookkeeping
+            with torch.no_grad():
+                latents = vae.encode(batch["pixel_values"].to(weight_dtype)).latent_dist.sample()
             latents = latents * vae.config.scaling_factor
             noise = torch.randn_like(latents)
 
@@ -198,7 +207,8 @@ def train(observer, args: Arguments):
             noisy_latents = noise_scheduler.add_noise(latents, noise, timesteps)
 
             # Get the text embedding for conditioning
-            encoder_hidden_states = encoder(batch["input_ids"], return_dict=False)[0]
+            with torch.no_grad():
+                encoder_hidden_states = encoder(batch["input_ids"], return_dict=False)[0]
 
             # Predict the noise residual and compute loss
             model_pred = unet(noisy_latents, timesteps, encoder_hidden_states, return_dict=False)[0]
@@ -209,7 +219,7 @@ def train(observer, args: Arguments):
             accelerator.backward(loss)
             optimizer.step()
             lr_scheduler.step()
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
 
 
 
