@@ -208,7 +208,10 @@ def _collate_encoded(batch):
     """-> (encoded images, (heights, widths)), targets; the sizes are read here, in the worker"""
     images, targets = zip(*batch)
     sizes = [GPUDecodeAugment._jpeg_size(img) for img in images]
-    return (list(images), sizes), torch.tensor(targets)
+    # one flat buffer: a list of tensors costs one shared-memory fd per image between the
+    # worker and the main process, enough to run out of fds (EBADF) at a large batch size
+    lengths = torch.tensor([len(img) for img in images])
+    return (torch.cat(images), lengths, sizes), torch.tensor(targets)
 
 
 class GPUDecodeAugment:
@@ -269,7 +272,8 @@ class GPUDecodeAugment:
         from torchvision.io import decode_jpeg, ImageReadMode
         from torchvision.ops import roi_align
 
-        encoded, sizes = batch
+        flat, lengths, sizes = batch
+        encoded = list(torch.split(flat, lengths.tolist()))
         boxes = self.crop_boxes(*zip(*sizes)).to(self.device, non_blocking=True)
 
         outs = []
