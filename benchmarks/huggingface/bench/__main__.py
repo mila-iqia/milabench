@@ -86,6 +86,9 @@ class Runner:
             self.amp_context = nullcontext
 
     def step(self, data):
+        # the gradients were never reset: every backward accumulated into the previous ones
+        # (an extra read + add per parameter); set_to_none lets backward write them directly
+        self.optimizer.zero_grad(set_to_none=True)
         with self.amp_context():
             outputs = self.model(**data)
 
