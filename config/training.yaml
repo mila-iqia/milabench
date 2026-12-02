@@ -168,8 +168,7 @@ resnet152-ddp-gpus:
   argv:
     --model: resnet152
     --batch-size: "auto_batch(256)"
-    # the CPU decode (8 workers) capped it at ~2400 img/s/GPU; 14 cores per GPU on a 8xB200 node
-    --num-workers: "auto({n_worker}, 12)"
+    --num-workers: "auto({n_worker}, 8)"
     --loader: torch
 
 _convnext_large-base:
@@ -406,8 +405,7 @@ _lightning:
       skip: 10
   argv:
     --epochs: 10
-    # the CPU decode (8 workers) is the bottleneck; 14 cores per GPU on a 8xB200 node
-    --num-workers: "auto({n_worker}, 12)"
+    --num-workers: "auto({n_worker}, 8)"
     --loader: pytorch
     --data: "{milabench_data}/FakeImageNet"
     --model: resnet152
