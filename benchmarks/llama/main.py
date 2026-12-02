@@ -195,6 +195,9 @@ def huggingface_main(args, model, config):
             eos_token_id=tokenizer.eos_token_id,
             max_new_tokens=256,
             truncation=True,
+            # static KV cache: fixed shapes for the bs=1 decode steps, which transformers then runs
+            # through torch.compile (the dynamic cache decode is launch bound)
+            cache_implementation="static",
         )
 
         for seq in sequences:
