@@ -99,7 +99,7 @@ def test_swebench_run_summary(tmp_path, monkeypatch):
                 (out / "trajectories" / i).mkdir(parents=True)
                 (out / "trajectories" / i / f"{i}.traj.json").write_text(json.dumps(t))
         else:
-            (out / f"hosted_vllm__model.{cmd[cmd.index('-r') + 1]}.json").write_text(json.dumps({"resolved_ids": ["a__a-1"]}))
+            (out / f"hosted_vllm__model.{cmd[cmd.index('--run-id') + 1]}.json").write_text(json.dumps({"resolved_ids": ["a__a-1"]}))
         return NS(returncode=0)
 
     monkeypatch.setattr(swebench.subprocess, "run", fake_run)
@@ -124,7 +124,8 @@ def test_swebench_run_summary(tmp_path, monkeypatch):
 
 def test_supported_tasks_follow_the_server():
     tasks = ["gsm8k", "bfcl", "logprobs", "needle"]
-    kept, dropped = quality.supported_tasks(tasks, "vllm", {"--max-logprobs": 64, "--tool-call-parser": "x", "--max-model-len": 65536})
+    kept, dropped = quality.supported_tasks(tasks, "vllm", {"--max-logprobs": 64, "--tool-call-parser": "x",
+                                                              "--enable-auto-tool-choice": True, "--max-model-len": 65536})
     assert kept == tasks and not dropped
     kept, dropped = quality.supported_tasks(tasks, "vllm", {"--max-logprobs": 64, "--max-model-len": 8192,
                                                              "--speculative-config": '{"method": "mtp"}'})
