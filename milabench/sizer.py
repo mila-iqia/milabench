@@ -118,6 +118,8 @@ OOM_MARKERS = (
     # NCCL / CUDA runtime (c10 errors): "NCCL WARN Cuda failure 2 'out of memory'"
     "'out of memory'",
     "CUDA error: out of memory",
+    # Intel XPU (Level Zero): UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY
+    "OUT_OF_DEVICE_MEMORY",
 )
 
 # A run that crashed with a GPU this full ran out of memory, even when the message did not reach
