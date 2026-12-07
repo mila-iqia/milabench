@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -68,11 +70,30 @@ class BackendSection:
         return self.platform_constraints
 
 
+TOML_NAME = re.compile(r"requirements(\.[\w-]+)?\.toml")
+
+
+def requirements_toml(benchmark_path: Path | str, name: str | None = None) -> Path:
+    """The requirements TOML of a benchmark: ``requirements.toml``, or ``requirements.<name>.toml`` for a named set
+    (a config entry's ``requirements: <name>``: one pack, several environments). A TOML path is returned as is."""
+    path = Path(benchmark_path)
+    if path.suffix == ".toml":
+        return path
+    return path / (f"requirements.{name}.toml" if name else "requirements.toml")
+
+
+def requirements_tomls(benchmark_dir: Path | str) -> list[Path]:
+    """Every requirements TOML of a benchmark directory: the default set first, then the named ones."""
+    path = Path(benchmark_dir)
+    found = sorted(p for p in path.glob("requirements*.toml") if TOML_NAME.fullmatch(p.name))
+    return sorted(found, key=lambda p: p.name != "requirements.toml")
+
+
 def has_toml_requirements(benchmark_path: Path | str) -> bool:
-    """Check if a benchmark directory has a requirements.toml file."""
+    """Check if a benchmark directory has a requirements.toml file (or the path is a requirements TOML)."""
     path = Path(benchmark_path)
     if path.is_file():
-        return path.name == "requirements.toml"
+        return bool(TOML_NAME.fullmatch(path.name))
     return (path / "requirements.toml").exists()
 
 

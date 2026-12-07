@@ -536,14 +536,24 @@ class Package(BasePackage):
     prepare_script = "prepare.py"
     base_requirements = "requirements.in"
 
+    @property
+    def requirements_set(self):
+        """The entry's ``requirements: <name>``: install ``requirements.<name>.toml`` (or ``requirements.<name>.in``)
+        instead of the pack's default set. One pack, several environments (e.g. benchmarks/serving: vLLM, vLLM-Omni,
+        the decision models' transformers stack)."""
+        return self.config.get("requirements")
+
     def requirements_map(self, variant=None):
         if variant is None:
             variant = self.config.get("install_variant", None)
-        base_reqs = (
-            [self.base_requirements]
-            if isinstance(self.base_requirements, str)
-            else self.base_requirements
-        )
+        if self.requirements_set:
+            base_reqs = [f"requirements.{self.requirements_set}.in"]
+        else:
+            base_reqs = (
+                [self.base_requirements]
+                if isinstance(self.base_requirements, str)
+                else self.base_requirements
+            )
         base_reqs = [self.dirs.code / req for req in base_reqs]
         if variant == "unpinned":
             return {req: req for req in base_reqs}
@@ -692,12 +702,14 @@ class Package(BasePackage):
     async def _try_toml_install(self) -> bool:
         """Attempt TOML-based install. Returns True if handled, False to fall back."""
         from .dependencies import has_toml_requirements, install_args, load_platform_config, apply_overrides
+        from .dependencies.requirements import requirements_toml
 
         if not option("use_toml_deps", int, 1):
             return False
 
-        benchmark_path = self.dirs.code
-        if not has_toml_requirements(benchmark_path):
+        # the default set, or the entry's named one (requirements.<name>.toml); none: the .in install
+        benchmark_path = requirements_toml(self.dirs.code, self.requirements_set)
+        if not benchmark_path.exists() or not has_toml_requirements(benchmark_path):
             return False
 
         ivar = self.config.get("install_variant", None)

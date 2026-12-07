@@ -88,7 +88,8 @@ def install_args(
     This is the main entry point called from pack.py install().
 
     Args:
-        benchmark_path: Path to the benchmark directory.
+        benchmark_path: Path to the benchmark directory, or one of its requirements TOMLs (a named set:
+            ``requirements.<name>.toml``).
         platform_config: Loaded platform configuration.
         backend: Backend name (cuda, rocm, etc.).
         pin_dir: Path to .pin/ directory.
@@ -101,6 +102,9 @@ def install_args(
         InstallArgs with paths and arguments ready for pip install.
     """
     benchmark_path = Path(benchmark_path)
+    bench_dir = benchmark_path.parent if benchmark_path.suffix == ".toml" else benchmark_path
+    # a named set (requirements.<name>.toml) keeps its own generated file
+    set_name = benchmark_path.name.removeprefix("requirements").removesuffix(".toml") if benchmark_path.suffix == ".toml" else ""
     all_overrides = _merge_backend_override(backend, platform_config, overrides)
 
     # Resolve dependencies to flat list
@@ -123,14 +127,14 @@ def install_args(
         "# Edit requirements.toml, not this file: install regenerates it.\n"
     )
     content = header + "".join(f"{dep}\n" for dep in resolved_deps)
-    temp_req_path = benchmark_path / f"requirements.{backend}.txt"
+    temp_req_path = bench_dir / f"requirements{set_name}.{backend}.txt"
     try:
         temp_req_path.write_text(content)
     except OSError:
         temp_req = tempfile.NamedTemporaryFile(
             mode="w",
             suffix=".txt",
-            prefix=f"milabench-{benchmark_path.name}-",
+            prefix=f"milabench-{bench_dir.name}-",
             delete=False,
         )
         temp_req.write(content)
@@ -154,7 +158,7 @@ def install_args(
         temp_cons = tempfile.NamedTemporaryFile(
             mode="w",
             suffix=".txt",
-            prefix=f"milabench-{benchmark_path.name}-platform-",
+            prefix=f"milabench-{bench_dir.name}-platform-",
             delete=False,
         )
         temp_cons.write("\n".join(platform_lines) + "\n")
@@ -211,7 +215,7 @@ def install_args(
         temp_ovr = tempfile.NamedTemporaryFile(
             mode="w",
             suffix=".txt",
-            prefix=f"milabench-{benchmark_path.name}-overrides-",
+            prefix=f"milabench-{bench_dir.name}-overrides-",
             delete=False,
         )
         temp_ovr.write("\n".join(override_lines) + "\n")

@@ -18,6 +18,7 @@ from .platforms import (
 from .requirements import (
     has_toml_requirements,
     load_benchmark_requirements,
+    requirements_tomls,
     SUPPORTED_BACKENDS,
 )
 
@@ -107,21 +108,23 @@ def _collect_all_toml_deps(
         if not has_toml_requirements(bench_dir):
             continue
 
-        reqs = load_benchmark_requirements(bench_dir)
-        if not reqs.is_enabled(backend):
-            continue
-
-        deps = reqs.get_dependencies(backend)
-        variables = platform_config.resolve_vars(overrides)
-
-        for dep in deps:
-            try:
-                resolved = dep.format(**variables)
-            except KeyError:
+        # the default set and the named ones (requirements.<name>.toml: one pack, several environments)
+        for toml in requirements_tomls(bench_dir):
+            reqs = load_benchmark_requirements(toml)
+            if not reqs.is_enabled(backend):
                 continue
-            if resolved not in seen:
-                seen.add(resolved)
-                all_deps.append(resolved)
+
+            deps = reqs.get_dependencies(backend)
+            variables = platform_config.resolve_vars(overrides)
+
+            for dep in deps:
+                try:
+                    resolved = dep.format(**variables)
+                except KeyError:
+                    continue
+                if resolved not in seen:
+                    seen.add(resolved)
+                    all_deps.append(resolved)
 
     return platform_config.merge_vendor_requires(all_deps, backend, overrides)
 
