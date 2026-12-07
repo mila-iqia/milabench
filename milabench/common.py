@@ -55,8 +55,9 @@ class CommonArguments:
 
 def get_multipack(args, run_name=None, overrides={}):
     override = [
-        # keys may contain dashes: the argv of a benchmark (torchatari.argv.--num-envs=64)
-        o if re.match(pattern=r"[.\w-]+=", string=o) else f"={o}" for o in args.override
+        # keys may contain dashes (bench names, argv: torchatari.argv.--num-envs=64),
+        # and "*" is the entry merged over every bench
+        o if re.match(pattern=r"[.\w*-]+=", string=o) else f"={o}" for o in args.override
     ]
 
     override.extend(
