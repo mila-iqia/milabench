@@ -498,7 +498,7 @@ def summarize(task: str, items: list[dict], results: list[dict], wall: float, *,
 def run(bench_argv, spec: dict, *, flag, output_dir: str, name: str, push) -> list[dict]:
     """Every task of the pass against the running server; one ``eval_summary`` per task."""
     host = flag(bench_argv, "--host", "127.0.0.1")
-    port = flag(bench_argv, "--port", "8000")
+    port = flag(bench_argv, "--port", os.environ.get("MILABENCH_SERVE_PORT") or "8000")
     model = flag(bench_argv, "--served-model-name") or flag(bench_argv, "--model")
     base_url = f"http://{host}:{port}"
     tier = spec.get("tier", "quick")

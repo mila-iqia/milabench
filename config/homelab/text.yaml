@@ -6,7 +6,8 @@
 #   homelab-llamacpp-*      llama.cpp GGUF, native backend (SYCL / CUDA / HIP) vs Vulkan, conc 1 / 8
 #
 # Then, on the regular per-arch install (bottom of the file), recent 4-bit models + speculative decoding:
-#   homelab-vllm-{qwen36-35b-a3b, gemma4-26b-a4b}-*-mtp, homelab-vllm-qwen38-27b-nvfp4-dflash2,
+#   homelab-vllm-{qwen36-35b-a3b, gemma4-26b-a4b}-*-mtp, homelab-vllm-qwen4-35b-a3b-fp8-mtp (container),
+#   homelab-vllm-qwen38-27b-nvfp4-dflash2,
 #   homelab-vllm-{qwen3-coder-30b-a3b-awq, nemotron3-nano-30b-a3b-nvfp4, qwen36-27b-nvfp4, gptoss-120b-mxfp4},
 #   homelab-llamacpp-glm53-flash-q2 (and homelab-sglang-qwen38-27b-nvfp4-dflash2, off)
 #
@@ -802,6 +803,56 @@ homelab-vllm-qwen36-35b-a3b-nvfp4-mtp:
       nvidia/Qwen3.6-35B-A3B-NVFP4: true
       --trust-remote-code: true
       --speculative-config: '{"method": "mtp", "num_speculative_tokens": 3}'
+
+# --- Qwen4-35B-A3B FP8 (Qwen, 2026-12; Apache-2.0): the successor of the Qwen3.6-35B-A3B entry above, same
+# 35B / 3B-active size. 256 experts (8 routed + 1 shared), Gated DeltaNet hybrid with Qwen Sparse Attention on every
+# 4th of 40 layers, vision encoder, 1 MTP layer, 1M native context. Qwen's own FP8 (128x128 blocks, dynamic
+# activations): 60 GB on disk, 39.7 GB of weights on the GPU, plus a 20.5 GB n-gram embedding table the server
+# keeps in host RAM (on the Spark that is the same unified memory: the KV size below leaves room for it).
+# No vLLM release serves it (Qwen4MoeForConditionalGeneration: not in homelab-serving's 0.33 nor in 0.34): the
+# server is the recipe's image (https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B, arm64 + amd64) run by podman,
+# as Inkling 2 Mini. The recipe does not list GB10: its flags, except the KV dtype (the recipe's nvfp4 KV is
+# untested on sm_121, the fp8 of _llm_vllm kept; switch to nvfp4 if fp8 fails to load) and
+# --disable-flashinfer-autotune (faster startup, slower prefill). Thinking off: enable_thinking=false maps to
+# reasoning_effort "off" in its template, so the hybrid passes work unchanged. ---
+homelab-vllm-qwen4-35b-a3b-fp8-mtp:
+  inherits: _llm_vllm
+  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  enabled: true
+  weight: 1
+  tags:
+    - text
+    - moe
+    - fp8
+    - mtp
+    - container
+  url: https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8
+  client:
+    passes: *llm_hybrid_vlm
+    argv:
+      --model: Qwen/Qwen4-35B-A3B-FP8
+      --trust-remote-code: true  # vllm bench loads its tokenizer (tokenization_qwen4.py) in the client too
+  server:
+    command: [podman, run, --rm, --replace, --name, milabench-qwen4-35b-a3b, --device, nvidia.com/gpu=all,
+              --ipc=host, --network=host, -v, /opt/milabench/data/hub:/opt/milabench/data/hub,
+              -e, HF_HUB_CACHE=/opt/milabench/data/hub, -e, HF_HUB_OFFLINE=1, -e, VLLM_USE_RUST_FRONTEND=1,
+              docker.io/vllm/vllm-openai:qwen4]
+    argv:
+      --tool-call-parser: qwen4
+      --reasoning-parser: qwen4
+      --limit-mm-per-prompt: '{"image": 1, "video": 0}'  # the image passes: one image per request
+      Qwen/Qwen4-35B-A3B-FP8: true
+      --trust-remote-code: true  # its tokenizer is code in the repo (tiktoken)
+      --tensor-parallel-size: 1
+      --speculative-config: '{"method": "mtp", "num_speculative_tokens": 3, "index_share_for_mtp_iteration": true}'
+      --attention-config.indexer_kv_dtype: fp8  # the sparse-attention indexer's cache, as in the recipe
+      --safetensors-load-strategy: eager
+      # 10 GiB, by hand (no VLLMServer extras for a raw command). 24 GiB ran the Spark out of unified memory
+      # (2026-12-04 18:39, NV_ERR_NO_MEMORY at the KV allocation): the server holds ~79 GB before its KV (weights,
+      # the 20.5 GB n-gram table, runtime). Its KV is small: 10 full-attention layers + MTP, 2 KV heads x 256, fp8,
+      # plus the 4x-compressed indexer = ~11.6 KB/token, so ~800k tokens (less the DeltaNet states) covers the
+      # largest passes (quality 16 x 36k, RULER 4 x 128k, ctx256k).
+      --kv-cache-memory-bytes: 10737418240
 
 # --- Qwen3-Coder-30B-A3B AWQ 4-bit ---
 homelab-vllm-qwen3-coder-30b-a3b-awq:
@@ -1685,6 +1736,1731 @@ homelab-llamacpp-step35-flash-q3:
         --num-warmups: "{concurrency}"
         --num-prompts: "expr({concurrency} * 5)"
 
+
+# =============================================================================================================
+# New models from the 2026-11-23..12-04 briefings (added 2026-12-05), with their quantization ladders.
+# llama.cpp entries need b13007 or newer (qwen4exp, raon1, kolibri1, mellum; draft-mtp / draft-dflash2): built
+# into $MILABENCH_BASE/extra/llamacpp/llama.cpp-b13007 (wheels repo, release llamacpp-b13007), selected by the queue
+# with MILABENCH_LLAMACPP_ROOT. Every one is tagged llamacpp-b13007. Quality: QualityBench quick tier, as the other llama.cpp
+# entries (hybrids thinking off, always-thinking models on); speculative drafters are lossless, so a -mtp/-dflash
+# variant only reruns the throughput passes. -bfcl: full BFCL on each model's reference quant.
+# Not here: Ergo 1.1T, GigaChat4-708B, Xing4.1 285B (llama.cpp unsupported), LingSante 560B: beyond one 128 GB GB10.
+# =============================================================================================================
+
+# --- Qwen4-35B-A3B GGUF (qwen4exp in llama.cpp): the quantization ladder of the vLLM FP8 entry above. GGUF sizes
+# include the 20B n-gram table. ggml-org's Q4_K_M / Q8_0 (+ its MTP head, mtp-*.gguf, --spec-type draft-mtp, 3 draft
+# tokens as Qwen's recipe) and unsloth's dynamic quants from 1-bit to 8-bit. BF16 (113 GB) does not fit. ---
+
+homelab-llamacpp-qwen4-35b-a3b-q4km-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: ggml-org/Qwen4-35B-A3B-GGUF
+      --file: Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+      --model: Qwen/Qwen4-35B-A3B-FP8
+
+homelab-llamacpp-qwen4-35b-a3b-q4km:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen4-35b-a3b-q4km-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF
+    server:
+      argv:
+        --repo: ggml-org/Qwen4-35B-A3B-GGUF
+        --file: Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+        --model: Qwen/Qwen4-35B-A3B-FP8
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+        --trust-remote-code: true  # the client loads its tokenizer (tokenization_qwen4.py)
+
+homelab-llamacpp-qwen4-35b-a3b-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: ggml-org/Qwen4-35B-A3B-GGUF
+      --file: Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
+      --model: Qwen/Qwen4-35B-A3B-FP8
+      --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+
+homelab-llamacpp-qwen4-35b-a3b-q8:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen4-35b-a3b-q8-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF
+    server:
+      argv:
+        --repo: ggml-org/Qwen4-35B-A3B-GGUF
+        --file: Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
+        --model: Qwen/Qwen4-35B-A3B-FP8
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+        --trust-remote-code: true  # the client loads its tokenizer (tokenization_qwen4.py)
+
+homelab-llamacpp-qwen4-35b-a3b-ud-iq1s-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: unsloth/Qwen4-35B-A3B-GGUF
+      --file: UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
+      --model: Qwen/Qwen4-35B-A3B-FP8
+
+homelab-llamacpp-qwen4-35b-a3b-ud-iq1s:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen4-35b-a3b-ud-iq1s-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+    server:
+      argv:
+        --repo: unsloth/Qwen4-35B-A3B-GGUF
+        --file: UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
+        --model: Qwen/Qwen4-35B-A3B-FP8
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+        --trust-remote-code: true  # the client loads its tokenizer (tokenization_qwen4.py)
+
+homelab-llamacpp-qwen4-35b-a3b-ud-q2kxl-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: unsloth/Qwen4-35B-A3B-GGUF
+      --file: UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf
+      --model: Qwen/Qwen4-35B-A3B-FP8
+
+homelab-llamacpp-qwen4-35b-a3b-ud-q2kxl:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen4-35b-a3b-ud-q2kxl-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+    server:
+      argv:
+        --repo: unsloth/Qwen4-35B-A3B-GGUF
+        --file: UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf
+        --model: Qwen/Qwen4-35B-A3B-FP8
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+        --trust-remote-code: true  # the client loads its tokenizer (tokenization_qwen4.py)
+
+homelab-llamacpp-qwen4-35b-a3b-ud-q3kxl-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: unsloth/Qwen4-35B-A3B-GGUF
+      --file: UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf
+      --model: Qwen/Qwen4-35B-A3B-FP8
+
+homelab-llamacpp-qwen4-35b-a3b-ud-q3kxl:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen4-35b-a3b-ud-q3kxl-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+    server:
+      argv:
+        --repo: unsloth/Qwen4-35B-A3B-GGUF
+        --file: UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf
+        --model: Qwen/Qwen4-35B-A3B-FP8
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+        --trust-remote-code: true  # the client loads its tokenizer (tokenization_qwen4.py)
+
+homelab-llamacpp-qwen4-35b-a3b-ud-iq4xs-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: unsloth/Qwen4-35B-A3B-GGUF
+      --file: UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+      --model: Qwen/Qwen4-35B-A3B-FP8
+
+homelab-llamacpp-qwen4-35b-a3b-ud-iq4xs:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen4-35b-a3b-ud-iq4xs-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+    server:
+      argv:
+        --repo: unsloth/Qwen4-35B-A3B-GGUF
+        --file: UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+        --model: Qwen/Qwen4-35B-A3B-FP8
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+        --trust-remote-code: true  # the client loads its tokenizer (tokenization_qwen4.py)
+
+homelab-llamacpp-qwen4-35b-a3b-ud-q4kxl-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: unsloth/Qwen4-35B-A3B-GGUF
+      --file: UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+      --model: Qwen/Qwen4-35B-A3B-FP8
+
+homelab-llamacpp-qwen4-35b-a3b-ud-q4kxl:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen4-35b-a3b-ud-q4kxl-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+    server:
+      argv:
+        --repo: unsloth/Qwen4-35B-A3B-GGUF
+        --file: UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+        --model: Qwen/Qwen4-35B-A3B-FP8
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+        --trust-remote-code: true  # the client loads its tokenizer (tokenization_qwen4.py)
+
+homelab-llamacpp-qwen4-35b-a3b-ud-q6kxl-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: unsloth/Qwen4-35B-A3B-GGUF
+      --file: UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+      --model: Qwen/Qwen4-35B-A3B-FP8
+      --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+
+homelab-llamacpp-qwen4-35b-a3b-ud-q6kxl:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen4-35b-a3b-ud-q6kxl-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+    server:
+      argv:
+        --repo: unsloth/Qwen4-35B-A3B-GGUF
+        --file: UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+        --model: Qwen/Qwen4-35B-A3B-FP8
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+        --trust-remote-code: true  # the client loads its tokenizer (tokenization_qwen4.py)
+
+homelab-llamacpp-qwen4-35b-a3b-ud-q8kxl-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: unsloth/Qwen4-35B-A3B-GGUF
+      --file: UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
+      --model: Qwen/Qwen4-35B-A3B-FP8
+      --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+
+homelab-llamacpp-qwen4-35b-a3b-ud-q8kxl:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen4-35b-a3b-ud-q8kxl-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+    server:
+      argv:
+        --repo: unsloth/Qwen4-35B-A3B-GGUF
+        --file: UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
+        --model: Qwen/Qwen4-35B-A3B-FP8
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+        --trust-remote-code: true  # the client loads its tokenizer (tokenization_qwen4.py)
+
+# qwen4-35b-a3b-q4km with its MTP head (throughput only: speculative decoding does not change the output)
+homelab-llamacpp-qwen4-35b-a3b-q4km-mtp:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen4-35b-a3b-q4km-mtp-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+      - mtp
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF
+    server:
+      argv:
+        --repo: ggml-org/Qwen4-35B-A3B-GGUF
+        --file: Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+        --model: Qwen/Qwen4-35B-A3B-FP8
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --draft-file: mtp-Qwen4-35B-A3B-Q8_0.gguf
+        --spec-type: draft-mtp
+        --spec-draft-n-max: 3
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+        --trust-remote-code: true  # the client loads its tokenizer (tokenization_qwen4.py)
+
+# qwen4-35b-a3b-q8 with its MTP head (throughput only: speculative decoding does not change the output)
+homelab-llamacpp-qwen4-35b-a3b-q8-mtp:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen4-35b-a3b-q8-mtp-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+      - mtp
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF
+    server:
+      argv:
+        --repo: ggml-org/Qwen4-35B-A3B-GGUF
+        --file: Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
+        --model: Qwen/Qwen4-35B-A3B-FP8
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --draft-file: mtp-Qwen4-35B-A3B-Q8_0.gguf
+        --spec-type: draft-mtp
+        --spec-draft-n-max: 3
+        --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+        --trust-remote-code: true  # the client loads its tokenizer (tokenization_qwen4.py)
+
+homelab-llamacpp-qwen4-35b-a3b-q4km-bfcl:
+  inherits: homelab-llamacpp-qwen4-35b-a3b-q4km-quality
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007, agent]
+  server:
+    argv:
+      --quality-tier: full
+      --quality-tasks: bfcl
+
+# --- Raon-1-mini (KRAFTON, 2026-11-24; 28.8B total / 4.3B active, 262k context, Apache-2.0), KRAFTON's GGUFs (raon1,
+# upstream llama.cpp). Hybrid (enable_thinking). Its vLLM support (NVFP4 + DFlash2 drafter) is still an open PR: not
+# here yet. The DFlash drafter GGUF (0.7 GB) goes with --spec-type draft-dflash2. ---
+
+homelab-llamacpp-raon1-mini-iq4xs-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: KRAFTON/Raon-1-mini-gguf
+      --file: raon-1-mini-IQ4_XS.gguf
+      --model: KRAFTON/Raon-1-mini
+
+homelab-llamacpp-raon1-mini-iq4xs:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-raon1-mini-iq4xs-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/KRAFTON/Raon-1-mini-gguf
+    server:
+      argv:
+        --repo: KRAFTON/Raon-1-mini-gguf
+        --file: raon-1-mini-IQ4_XS.gguf
+        --model: KRAFTON/Raon-1-mini
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-raon1-mini-q4km-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: KRAFTON/Raon-1-mini-gguf
+      --file: raon-1-mini-Q4_K_M.gguf
+      --model: KRAFTON/Raon-1-mini
+
+homelab-llamacpp-raon1-mini-q4km:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-raon1-mini-q4km-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/KRAFTON/Raon-1-mini-gguf
+    server:
+      argv:
+        --repo: KRAFTON/Raon-1-mini-gguf
+        --file: raon-1-mini-Q4_K_M.gguf
+        --model: KRAFTON/Raon-1-mini
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-raon1-mini-q6k-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: KRAFTON/Raon-1-mini-gguf
+      --file: raon-1-mini-Q6_K.gguf
+      --model: KRAFTON/Raon-1-mini
+
+homelab-llamacpp-raon1-mini-q6k:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-raon1-mini-q6k-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/KRAFTON/Raon-1-mini-gguf
+    server:
+      argv:
+        --repo: KRAFTON/Raon-1-mini-gguf
+        --file: raon-1-mini-Q6_K.gguf
+        --model: KRAFTON/Raon-1-mini
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-raon1-mini-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: KRAFTON/Raon-1-mini-gguf
+      --file: raon-1-mini-Q8_0.gguf
+      --model: KRAFTON/Raon-1-mini
+
+homelab-llamacpp-raon1-mini-q8:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-raon1-mini-q8-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/KRAFTON/Raon-1-mini-gguf
+    server:
+      argv:
+        --repo: KRAFTON/Raon-1-mini-gguf
+        --file: raon-1-mini-Q8_0.gguf
+        --model: KRAFTON/Raon-1-mini
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+# raon1-mini-q8 with KRAFTON's DFlash drafter (throughput only)
+homelab-llamacpp-raon1-mini-q8-dflash:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-raon1-mini-q8-dflash-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+      - dflash
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/KRAFTON/Raon-1-mini-gguf
+    server:
+      argv:
+        --repo: KRAFTON/Raon-1-mini-gguf
+        --file: raon-1-mini-Q8_0.gguf
+        --model: KRAFTON/Raon-1-mini
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --draft-file: dflash-raon-1-mini-Q8_0.gguf
+        --spec-type: draft-dflash2
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-raon1-mini-q8-bfcl:
+  inherits: homelab-llamacpp-raon1-mini-q8-quality
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007, agent]
+  server:
+    argv:
+      --quality-tier: full
+      --quality-tasks: bfcl
+
+# --- Kolibri-1.1 (Aleph Alpha, 2026-11-23; 75B total / 3.4B active, 384 experts top-6, 262k context, Apache-2.0).
+# Xylolabs' GGUFs (kolibri1). Its KV is small: sliding 513-token window on most layers, 4 indexed layers whose KV
+# others share. Hybrid (enable_thinking, reasoning_effort). vLLM has no Kolibri1_1ForCausalLM. Tokenizer from
+# Aleph-Alpha/Bienenelfe-1.1 (the official repo's new name). ---
+
+homelab-llamacpp-kolibri11-q2k-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: Xylolabs/Kolibri-1.1-GGUF
+      --file: Kolibri-1.1-Q2_K.gguf
+      --model: Aleph-Alpha/Bienenelfe-1.1
+
+homelab-llamacpp-kolibri11-q2k:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-kolibri11-q2k-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/Xylolabs/Kolibri-1.1-GGUF
+    server:
+      argv:
+        --repo: Xylolabs/Kolibri-1.1-GGUF
+        --file: Kolibri-1.1-Q2_K.gguf
+        --model: Aleph-Alpha/Bienenelfe-1.1
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-kolibri11-iq4xs-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: Xylolabs/Kolibri-1.1-GGUF
+      --file: Kolibri-1.1-IQ4_XS.gguf
+      --model: Aleph-Alpha/Bienenelfe-1.1
+
+homelab-llamacpp-kolibri11-iq4xs:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-kolibri11-iq4xs-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/Xylolabs/Kolibri-1.1-GGUF
+    server:
+      argv:
+        --repo: Xylolabs/Kolibri-1.1-GGUF
+        --file: Kolibri-1.1-IQ4_XS.gguf
+        --model: Aleph-Alpha/Bienenelfe-1.1
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-kolibri11-q4km-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: Xylolabs/Kolibri-1.1-GGUF
+      --file: Kolibri-1.1-Q4_K_M.gguf
+      --model: Aleph-Alpha/Bienenelfe-1.1
+      --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+
+homelab-llamacpp-kolibri11-q4km:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-kolibri11-q4km-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/Xylolabs/Kolibri-1.1-GGUF
+    server:
+      argv:
+        --repo: Xylolabs/Kolibri-1.1-GGUF
+        --file: Kolibri-1.1-Q4_K_M.gguf
+        --model: Aleph-Alpha/Bienenelfe-1.1
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-kolibri11-q6k-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: Xylolabs/Kolibri-1.1-GGUF
+      --file: Kolibri-1.1-Q6_K-00001-of-00002.gguf
+      --model: Aleph-Alpha/Bienenelfe-1.1
+      --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+
+homelab-llamacpp-kolibri11-q6k:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-kolibri11-q6k-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/Xylolabs/Kolibri-1.1-GGUF
+    server:
+      argv:
+        --repo: Xylolabs/Kolibri-1.1-GGUF
+        --file: Kolibri-1.1-Q6_K-00001-of-00002.gguf
+        --model: Aleph-Alpha/Bienenelfe-1.1
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-kolibri11-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: Xylolabs/Kolibri-1.1-GGUF
+      --file: Kolibri-1.1-Q8_0-00001-of-00002.gguf
+      --model: Aleph-Alpha/Bienenelfe-1.1
+      --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+
+homelab-llamacpp-kolibri11-q8:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-kolibri11-q8-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/Xylolabs/Kolibri-1.1-GGUF
+    server:
+      argv:
+        --repo: Xylolabs/Kolibri-1.1-GGUF
+        --file: Kolibri-1.1-Q8_0-00001-of-00002.gguf
+        --model: Aleph-Alpha/Bienenelfe-1.1
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-kolibri11-q4km-bfcl:
+  inherits: homelab-llamacpp-kolibri11-q4km-quality
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007, agent]
+  server:
+    argv:
+      --quality-tier: full
+      --quality-tasks: bfcl
+
+# --- Mellum2.1-12B-A2.5B (JetBrains; coding model for agents, Apache-2.0), JetBrains' GGUFs (mellum). Instruct
+# answers directly (thinking off); Thinking is scored thinking on (4 slots of 40k for 32k replies). vLLM only runs
+# MellumForCausalLM through its Transformers fallback, so llama.cpp gives the representative speed. MXFP4_MOE:
+# FP4 experts on Blackwell. The MTP head (mtp-*.gguf) with --spec-type draft-mtp. ---
+
+homelab-llamacpp-mellum21-instruct-mxfp4-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, coding, llamacpp-b13007]
+  server:
+    argv:
+      --repo: JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+      --file: Mellum2.1-12B-A2.5B-Instruct-MXFP4_MOE.gguf
+      --model: JetBrains/Mellum2.1-12B-A2.5B-Instruct
+
+homelab-llamacpp-mellum21-instruct-mxfp4:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-mellum21-instruct-mxfp4-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - coding
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+    server:
+      argv:
+        --repo: JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+        --file: Mellum2.1-12B-A2.5B-Instruct-MXFP4_MOE.gguf
+        --model: JetBrains/Mellum2.1-12B-A2.5B-Instruct
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-mellum21-instruct-q4km-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, coding, llamacpp-b13007]
+  server:
+    argv:
+      --repo: JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+      --file: Mellum2.1-12B-A2.5B-Instruct-Q4_K_M.gguf
+      --model: JetBrains/Mellum2.1-12B-A2.5B-Instruct
+
+homelab-llamacpp-mellum21-instruct-q4km:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-mellum21-instruct-q4km-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - coding
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+    server:
+      argv:
+        --repo: JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+        --file: Mellum2.1-12B-A2.5B-Instruct-Q4_K_M.gguf
+        --model: JetBrains/Mellum2.1-12B-A2.5B-Instruct
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-mellum21-instruct-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, coding, llamacpp-b13007]
+  server:
+    argv:
+      --repo: JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+      --file: Mellum2.1-12B-A2.5B-Instruct-Q8_0.gguf
+      --model: JetBrains/Mellum2.1-12B-A2.5B-Instruct
+
+homelab-llamacpp-mellum21-instruct-q8:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-mellum21-instruct-q8-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - coding
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+    server:
+      argv:
+        --repo: JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+        --file: Mellum2.1-12B-A2.5B-Instruct-Q8_0.gguf
+        --model: JetBrains/Mellum2.1-12B-A2.5B-Instruct
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-mellum21-instruct-bf16-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  tags: [text, moe, gguf, coding, llamacpp-b13007]
+  server:
+    argv:
+      --repo: JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+      --file: Mellum2.1-12B-A2.5B-Instruct-BF16.gguf
+      --model: JetBrains/Mellum2.1-12B-A2.5B-Instruct
+
+homelab-llamacpp-mellum21-instruct-bf16:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-mellum21-instruct-bf16-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - coding
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+    server:
+      argv:
+        --repo: JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+        --file: Mellum2.1-12B-A2.5B-Instruct-BF16.gguf
+        --model: JetBrains/Mellum2.1-12B-A2.5B-Instruct
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+# mellum21-instruct-q8 with its MTP head (throughput only)
+homelab-llamacpp-mellum21-instruct-q8-mtp:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-mellum21-instruct-q8-mtp-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - coding
+      - llamacpp-b13007
+      - mtp
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+    server:
+      argv:
+        --repo: JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF
+        --file: Mellum2.1-12B-A2.5B-Instruct-Q8_0.gguf
+        --model: JetBrains/Mellum2.1-12B-A2.5B-Instruct
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --draft-file: mtp-Mellum2.1-12B-A2.5B-Instruct-BF16.gguf
+        --spec-type: draft-mtp
+        --spec-draft-n-max: 3
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-mellum21-thinking-q4km-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 21600
+  tags: [text, moe, gguf, coding, llamacpp-b13007]
+  server:
+    argv:
+      --repo: JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF
+      --file: Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf
+      --model: JetBrains/Mellum2.1-12B-A2.5B-Thinking
+      --quality-thinking: "on"
+      --quality-thinking-max-tokens: 32768
+      --parallel: 4
+      --ctx-size: 163840
+
+homelab-llamacpp-mellum21-thinking-q4km:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-mellum21-thinking-q4km-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - coding
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF
+    server:
+      argv:
+        --repo: JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF
+        --file: Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf
+        --model: JetBrains/Mellum2.1-12B-A2.5B-Thinking
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-mellum21-thinking-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 21600
+  tags: [text, moe, gguf, coding, llamacpp-b13007]
+  server:
+    argv:
+      --repo: JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF
+      --file: Mellum2.1-12B-A2.5B-Thinking-Q8_0.gguf
+      --model: JetBrains/Mellum2.1-12B-A2.5B-Thinking
+      --quality-thinking: "on"
+      --quality-thinking-max-tokens: 32768
+      --parallel: 4
+      --ctx-size: 163840
+
+homelab-llamacpp-mellum21-thinking-q8:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-mellum21-thinking-q8-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - coding
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF
+    server:
+      argv:
+        --repo: JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF
+        --file: Mellum2.1-12B-A2.5B-Thinking-Q8_0.gguf
+        --model: JetBrains/Mellum2.1-12B-A2.5B-Thinking
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-mellum21-instruct-q8-bfcl:
+  inherits: homelab-llamacpp-mellum21-instruct-q8-quality
+  max_duration: 14400
+  tags: [text, moe, gguf, coding, llamacpp-b13007, agent]
+  server:
+    argv:
+      --quality-tier: full
+      --quality-tasks: bfcl
+
+homelab-llamacpp-mellum21-thinking-q8-bfcl:
+  inherits: homelab-llamacpp-mellum21-thinking-q8-quality
+  max_duration: 21600
+  tags: [text, moe, gguf, coding, llamacpp-b13007, agent]
+  server:
+    argv:
+      --quality-tier: full
+      --quality-tasks: bfcl
+
+# --- Qwen3.8-27B on llama.cpp (ggml-org GGUFs): the same-engine reference for Ternary-Bonsai and the harness adapters
+# below, and its own quantization ladder (Q4_K_M / NVFP4 / Q8_0) next to the vLLM NVFP4 entry. ---
+
+homelab-llamacpp-qwen38-27b-q4km-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, dense, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: ggml-org/Qwen3.8-27B-GGUF
+      --file: Qwen3.8-27B-Q4_K_M.gguf
+      --model: Qwen/Qwen3.8-27B
+
+homelab-llamacpp-qwen38-27b-q4km:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen38-27b-q4km-conc{concurrency}'
+    tags:
+      - text
+      - dense
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF
+    server:
+      argv:
+        --repo: ggml-org/Qwen3.8-27B-GGUF
+        --file: Qwen3.8-27B-Q4_K_M.gguf
+        --model: Qwen/Qwen3.8-27B
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-qwen38-27b-nvfp4-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, dense, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: ggml-org/Qwen3.8-27B-GGUF
+      --file: Qwen3.8-27B-NVFP4.gguf
+      --model: Qwen/Qwen3.8-27B
+
+homelab-llamacpp-qwen38-27b-nvfp4:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen38-27b-nvfp4-conc{concurrency}'
+    tags:
+      - text
+      - dense
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF
+    server:
+      argv:
+        --repo: ggml-org/Qwen3.8-27B-GGUF
+        --file: Qwen3.8-27B-NVFP4.gguf
+        --model: Qwen/Qwen3.8-27B
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-qwen38-27b-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, dense, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: ggml-org/Qwen3.8-27B-GGUF
+      --file: Qwen3.8-27B-Q8_0.gguf
+      --model: Qwen/Qwen3.8-27B
+
+homelab-llamacpp-qwen38-27b-q8:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen38-27b-q8-conc{concurrency}'
+    tags:
+      - text
+      - dense
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF
+    server:
+      argv:
+        --repo: ggml-org/Qwen3.8-27B-GGUF
+        --file: Qwen3.8-27B-Q8_0.gguf
+        --model: Qwen/Qwen3.8-27B
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+# qwen38-27b-q8 with its MTP head (throughput only)
+homelab-llamacpp-qwen38-27b-q8-mtp:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen38-27b-q8-mtp-conc{concurrency}'
+    tags:
+      - text
+      - dense
+      - gguf
+      - llamacpp-b13007
+      - mtp
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF
+    server:
+      argv:
+        --repo: ggml-org/Qwen3.8-27B-GGUF
+        --file: Qwen3.8-27B-Q8_0.gguf
+        --model: Qwen/Qwen3.8-27B
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --draft-file: mtp-Qwen3.8-27B-Q8_0.gguf
+        --spec-type: draft-mtp
+        --spec-draft-n-max: 3
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+# qwen38-27b-q8 with ggml-org's DFlash drafter (throughput only)
+homelab-llamacpp-qwen38-27b-q8-dflash:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-qwen38-27b-q8-dflash-conc{concurrency}'
+    tags:
+      - text
+      - dense
+      - gguf
+      - llamacpp-b13007
+      - dflash
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF
+    server:
+      argv:
+        --repo: ggml-org/Qwen3.8-27B-GGUF
+        --file: Qwen3.8-27B-Q8_0.gguf
+        --model: Qwen/Qwen3.8-27B
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --draft-file: dflash-Qwen3.8-27B-Q8_0.gguf
+        --spec-type: draft-dflash
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+# --- Ternary-Bonsai-2.5-27B (prism-ml, 2026-11-24): Qwen3.8-27B at ~1.76-2 bits per weight (claims SWE-bench
+# Verified 75.6 at 6-8 GB: compare with qwen38-27b-* above). Q2_0 runs on upstream llama.cpp >= b11556; PTQ1_0 /
+# PQ2_0 need PrismML's fork (not here). The -mtp file carries Qwen3.8's MTP head (--spec-type draft-mtp). ---
+
+homelab-llamacpp-bonsai25-27b-q2-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, dense, gguf, lowbit, llamacpp-b13007]
+  server:
+    argv:
+      --repo: prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+      --file: Ternary-Bonsai-2.5-27B-Q2_0.gguf
+      --model: Qwen/Qwen3.8-27B
+
+homelab-llamacpp-bonsai25-27b-q2:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-bonsai25-27b-q2-conc{concurrency}'
+    tags:
+      - text
+      - dense
+      - gguf
+      - lowbit
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+    server:
+      argv:
+        --repo: prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+        --file: Ternary-Bonsai-2.5-27B-Q2_0.gguf
+        --model: Qwen/Qwen3.8-27B
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+# bonsai25-27b-q2 with the MTP head in its -mtp file (throughput only)
+homelab-llamacpp-bonsai25-27b-q2-mtp:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-bonsai25-27b-q2-mtp-conc{concurrency}'
+    tags:
+      - text
+      - dense
+      - gguf
+      - lowbit
+      - llamacpp-b13007
+      - mtp
+    inherits: _llamacpp_serving
+    enabled: true
+    weight: 1
+    url: https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+    server:
+      argv:
+        --repo: prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+        --file: Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf
+        --model: Qwen/Qwen3.8-27B
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --spec-type: draft-mtp
+        --spec-draft-n-max: 3
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-bonsai25-27b-q2-bfcl:
+  inherits: homelab-llamacpp-bonsai25-27b-q2-quality
+  max_duration: 14400
+  tags: [text, dense, gguf, lowbit, llamacpp-b13007, agent]
+  server:
+    argv:
+      --quality-tier: full
+      --quality-tasks: bfcl
+
+# --- harness-hub adapters for Qwen3.8-27B (Hugging Face, 2026-11-16..12-01): LoRAs RL-trained inside agent harnesses
+# (Pi, OpenCode, Hermes Agent) plus a merged 'super' adapter. pi / think-pi ship merged Q8_0 GGUFs; the others are
+# LoRA GGUFs on ggml-org's Q8_0 (--lora-repo/--lora-file). Same weights as qwen38-27b-q8: quality and tool calling
+# only (the -bfcl entries); the harnesses themselves are not what QualityBench runs. think-pi is scored thinking on. ---
+
+homelab-llamacpp-qwen38-27b-pi-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, dense, gguf, adapter, llamacpp-b13007]
+  server:
+    argv:
+      --repo: harness-hub/Qwen3.8-27B-pi-adapted-GGUF
+      --file: Qwen3.8-27B-pi-Q8_0.gguf
+      --model: Qwen/Qwen3.8-27B
+
+homelab-llamacpp-qwen38-27b-think-pi-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 43200
+  tags: [text, dense, gguf, adapter, llamacpp-b13007]
+  server:
+    argv:
+      --repo: harness-hub/Qwen3.8-27B-think-pi-adapted-GGUF
+      --file: Qwen3.8-27B-think-pi-Q8_0.gguf
+      --model: Qwen/Qwen3.8-27B
+      --quality-thinking: "on"
+      --quality-thinking-max-tokens: 32768
+      --parallel: 4
+      --ctx-size: 163840
+
+homelab-llamacpp-qwen38-27b-opencode-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, dense, gguf, adapter, llamacpp-b13007]
+  server:
+    argv:
+      --repo: ggml-org/Qwen3.8-27B-GGUF
+      --file: Qwen3.8-27B-Q8_0.gguf
+      --model: Qwen/Qwen3.8-27B
+      --lora-repo: harness-hub/Qwen3.8-27B-opencode-adapted-GGUF
+      --lora-file: Qwen3.8-27B-opencode-lora-F16.gguf
+
+homelab-llamacpp-qwen38-27b-hermes-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, dense, gguf, adapter, llamacpp-b13007]
+  server:
+    argv:
+      --repo: ggml-org/Qwen3.8-27B-GGUF
+      --file: Qwen3.8-27B-Q8_0.gguf
+      --model: Qwen/Qwen3.8-27B
+      --lora-repo: harness-hub/Qwen3.8-27B-hermes-adapted-GGUF
+      --lora-file: Qwen3.8-27B-hermes-lora-F16.gguf
+
+homelab-llamacpp-qwen38-27b-super-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: true
+  weight: 1
+  max_duration: 14400
+  tags: [text, dense, gguf, adapter, llamacpp-b13007]
+  server:
+    argv:
+      --repo: ggml-org/Qwen3.8-27B-GGUF
+      --file: Qwen3.8-27B-Q8_0.gguf
+      --model: Qwen/Qwen3.8-27B
+      --lora-repo: harness-hub/Qwen3.8-27B-super-adapter-GGUF
+      --lora-file: Qwen3.8-27B-super-adapter-lora-F16.gguf
+
+homelab-llamacpp-qwen38-27b-q8-bfcl:
+  inherits: homelab-llamacpp-qwen38-27b-q8-quality
+  max_duration: 14400
+  tags: [text, dense, gguf, llamacpp-b13007, agent]
+  server:
+    argv:
+      --quality-tier: full
+      --quality-tasks: bfcl
+
+homelab-llamacpp-qwen38-27b-pi-q8-bfcl:
+  inherits: homelab-llamacpp-qwen38-27b-pi-q8-quality
+  max_duration: 14400
+  tags: [text, dense, gguf, adapter, llamacpp-b13007, agent]
+  server:
+    argv:
+      --quality-tier: full
+      --quality-tasks: bfcl
+
+homelab-llamacpp-qwen38-27b-opencode-q8-bfcl:
+  inherits: homelab-llamacpp-qwen38-27b-opencode-q8-quality
+  max_duration: 14400
+  tags: [text, dense, gguf, adapter, llamacpp-b13007, agent]
+  server:
+    argv:
+      --quality-tier: full
+      --quality-tasks: bfcl
+
+homelab-llamacpp-qwen38-27b-hermes-q8-bfcl:
+  inherits: homelab-llamacpp-qwen38-27b-hermes-q8-quality
+  max_duration: 14400
+  tags: [text, dense, gguf, adapter, llamacpp-b13007, agent]
+  server:
+    argv:
+      --quality-tier: full
+      --quality-tasks: bfcl
+
+homelab-llamacpp-qwen38-27b-super-q8-bfcl:
+  inherits: homelab-llamacpp-qwen38-27b-super-q8-quality
+  max_duration: 14400
+  tags: [text, dense, gguf, adapter, llamacpp-b13007, agent]
+  server:
+    argv:
+      --quality-tier: full
+      --quality-tasks: bfcl
+
+# --- Off until llama.cpp supports them (the configs are ready): GigaChat4-37B-A4B (Sber, gigachat4: only an integration
+# PR; license: non-commercial, individuals only, check before publishing results) and ERNIE-5.5-Flash-Preview
+# (Baidu, 280B-A14B, ernie5_5: not upstream; IQ2_XXS 82.8 GB fits like DeepSeek-V4-Flash Q2). ---
+
+homelab-llamacpp-gigachat4-37b-q4km-quality:
+  inherits: _llamacpp_quality
+  enabled: false  # llama.cpp has no gigachat4 yet
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: ai-sage/GigaChat4-37B-A4B-GGUF
+      --file: GigaChat4-37B-A4B-Q4_K_M/GigaChat4-37B-A4B-Q4_K_M.gguf
+      --model: ai-sage/GigaChat4-37B-A4B
+
+homelab-llamacpp-gigachat4-37b-q4km:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-gigachat4-37b-q4km-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: false  # llama.cpp has no gigachat4 yet
+    weight: 1
+    url: https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF
+    server:
+      argv:
+        --repo: ai-sage/GigaChat4-37B-A4B-GGUF
+        --file: GigaChat4-37B-A4B-Q4_K_M/GigaChat4-37B-A4B-Q4_K_M.gguf
+        --model: ai-sage/GigaChat4-37B-A4B
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-gigachat4-37b-q8-quality:
+  inherits: _llamacpp_quality
+  enabled: false  # llama.cpp has no gigachat4 yet
+  weight: 1
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: ai-sage/GigaChat4-37B-A4B-GGUF
+      --file: GigaChat4-37B-A4B-Q8_0/GigaChat4-37B-A4B-Q8_0.gguf
+      --model: ai-sage/GigaChat4-37B-A4B
+
+homelab-llamacpp-gigachat4-37b-q8:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-gigachat4-37b-q8-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: false  # llama.cpp has no gigachat4 yet
+    weight: 1
+    url: https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF
+    server:
+      argv:
+        --repo: ai-sage/GigaChat4-37B-A4B-GGUF
+        --file: GigaChat4-37B-A4B-Q8_0/GigaChat4-37B-A4B-Q8_0.gguf
+        --model: ai-sage/GigaChat4-37B-A4B
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+homelab-llamacpp-ernie55-flash-iq2xxs-quality:
+  inherits: _llamacpp_quality
+  enabled: false  # llama.cpp has no ernie5_5 yet
+  weight: 1
+  max_duration: 14400
+  tags: [text, moe, gguf, llamacpp-b13007]
+  server:
+    argv:
+      --repo: Xylolabs/ERNIE-5.5-Flash-Preview-GGUF
+      --file: ERNIE-5.5-Flash-Preview-IQ2_XXS-00001-of-00005.gguf
+      --model: baidu/ERNIE-5.5-Flash-Preview
+      --parallel: 4
+      --ctx-size: 32768
+      --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+
+homelab-llamacpp-ernie55-flash-iq2xxs:
+  matrix:
+    concurrency: [1, 4]
+  job:
+    name: 'homelab-llamacpp-ernie55-flash-iq2xxs-conc{concurrency}'
+    tags:
+      - text
+      - moe
+      - gguf
+      - llamacpp-b13007
+    inherits: _llamacpp_serving
+    enabled: false  # llama.cpp has no ernie5_5 yet
+    weight: 1
+    url: https://huggingface.co/Xylolabs/ERNIE-5.5-Flash-Preview-GGUF
+    server:
+      argv:
+        --repo: Xylolabs/ERNIE-5.5-Flash-Preview-GGUF
+        --file: ERNIE-5.5-Flash-Preview-IQ2_XXS-00001-of-00005.gguf
+        --model: baidu/ERNIE-5.5-Flash-Preview
+        --backend: native
+        --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+        --load-mode: dio  # direct I/O: no page-cache copy next to the GPU one while it loads (see DeepSeek-V4-Flash)
+    client:
+      argv:
+        --max-concurrency: "{concurrency}"
+        --num-warmups: "{concurrency}"
+        --num-prompts: "expr({concurrency} * 5)"
+
+# --- Qwen4-35B-A3B NVFP4 (RadixArk, ModelOpt mixed precision: NVFP4 experts, attention / DeltaNet / n-gram kept
+# higher; 46.9 GB): the vLLM 4-bit point next to Qwen's FP8, same container and flags. Its card targets SGLang:
+# untested on vLLM. ---
+homelab-vllm-qwen4-35b-a3b-nvfp4-mtp:
+  inherits: homelab-vllm-qwen4-35b-a3b-fp8-mtp
+  tags: [nvfp4]
+  url: https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4
+  client:
+    argv:
+      --model: RadixArk/Qwen4-35B-A3B-NVFP4
+  server:
+    argv:
+      Qwen/Qwen4-35B-A3B-FP8: null
+      RadixArk/Qwen4-35B-A3B-NVFP4: true
 
 # =============================================================================
 # Deployments that differ from the entry above them in one setting: their own entry, only the passes the

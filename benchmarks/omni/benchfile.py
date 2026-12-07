@@ -1,6 +1,6 @@
 from milabench.pack import Package
 import milabench.commands as cmd
-from milabench.commands.serving import InferenceServer
+from milabench.commands.serving import InferenceServer, with_serve_port
 from milabench.merge import merge
 from milabench.utils import assemble_options
 
@@ -70,15 +70,16 @@ class Omni(Package):
         return cmd.PackCommand(self, prep, *self.server_argv(), env=self.make_env(), cwd=prep.parent)
 
     def build_run_plan(self):
-        client_argv = self.client_argv()
+        # the port: the client's --port if the config sets one, else the system's serve port
+        client_argv = with_serve_port(self.client_argv())
         server = InferenceServer(
             # stopped by a signal once the client is done: its exit code is not a result
             self.copy(cmd.clone_with(self.config, {"tag": [*self.config["tag"], "server", "nolog"]})),
-            *self.server_argv(),
+            *with_serve_port(self.server_argv(), _flag(client_argv, "--port")),
             backend=self._section("server").get("backend", "vllm-omni"),
             command=self._section("server").get("command"),
             host=_flag(client_argv, "--host", "127.0.0.1"),
-            port=_flag(client_argv, "--port", 8000),
+            port=int(_flag(client_argv, "--port")),
             cwd=str(self.dirs.code),
         )
         main = self.dirs.code / self.main_script

@@ -99,6 +99,11 @@ def pass_definitions(models: list[dict], passes: list[str]) -> str:
 # thinking-on runs left out of the report, with why (bench prefix -> reason)
 THINK_INVALID: dict[str, str] = {}
 
+# long-context runs left out of the report, with why (bench -> reason)
+LONGCTX_DROPPED: dict[str, str] = {
+    "homelab-longctx-gptoss-120b-mxfp4": "user, 2026-12-04: keep gpt-oss-120b out of RULER (its 12-01 run is dropped)",
+}
+
 # thinking-on runs shown with a caveat (bench prefix -> what to know)
 THINK_CAVEAT = {
     "homelab-vllm-gemma4-26b": "Gemma 4 26B thinking on loops under greedy decoding (temperature 0, which QualityBench uses for "
@@ -955,7 +960,7 @@ function theme(){const dark=document.documentElement.dataset.theme==='dark'||(do
  return {SERIES0:dark?'#3987e5':'#2a78d6',SERIES1:dark?'#d95926':'#eb6834',SERIES2:dark?'#199e70':'#1baf7a',SERIES3:dark?'#c98500':'#eda100',SERIES0PALE:dark?'#244463':'#b4d0f1',SERIES1PALE:dark?'#5c3420':'#f8cab8',
   TEXT:css('--fg'),MUTED:css('--muted'),SURFACE:css('--surface'),LINE:css('--line')};}
 function fill(o,t){if(typeof o==='string')return t[o]??o;if(Array.isArray(o))return o.map(x=>fill(x,t));if(o&&typeof o==='object'){const r={};for(const k in o)r[k]=fill(o[k],t);return r;}return o;}
-function render(){if(!window.vegaEmbed)return;const t=theme();for(const v of views)v.finalize();views=[];current=null;
+function render(){if(!window.vegaEmbed){if(document.readyState!=='complete')addEventListener('load',render,{once:true});return;}const t=theme();for(const v of views)v.finalize();views=[];current=null;
  for(const id in specs){const el=document.getElementById(id);if(!el)continue;
   const spec=Object.assign({$schema:'https://vega.github.io/schema/vega-lite/v5.json',width:'container',autosize:{type:'fit-x',contains:'padding'}},fill(specs[id],t));
   spec.params=[{name:'hl',value:null}];spec.config={background:'transparent',font:'Inter, system-ui, sans-serif',view:{stroke:null},
@@ -1890,7 +1895,7 @@ function theme(){const dark=document.documentElement.dataset.theme==='dark'||(do
   TEXT:css('--fg'),MUTED:css('--muted'),SURFACE:css('--surface'),LINE:css('--line')};}
 function fill(o,t){if(typeof o==='string')return t[o]??o;if(Array.isArray(o))return o.map(x=>fill(x,t));if(o&&typeof o==='object'){const r={};for(const k in o)r[k]=fill(o[k],t);return r;}return o;}
 let views=[];
-function render(){if(!window.vegaEmbed)return;const t=theme();for(const v of views)v.finalize();views=[];
+function render(){if(!window.vegaEmbed){if(document.readyState!=='complete')addEventListener('load',render,{once:true});return;}const t=theme();for(const v of views)v.finalize();views=[];
  for(const id in specs){const el=document.getElementById(id);if(!el)continue;
   const spec=Object.assign({$schema:'https://vega.github.io/schema/vega-lite/v5.json',width:'container',autosize:{type:'fit-x',contains:'padding'}},fill(specs[id],t));
   spec.config={background:'transparent',font:'Inter, system-ui, sans-serif',view:{stroke:null},
@@ -1981,6 +1986,10 @@ def toolcall_section(rows: list[dict], specs: dict) -> str:
              + ("The group and category columns come from the extended pass (every second item of 9 categories): "
                 "<i>no call needed</i> rewards not calling a tool when none fits (made-up calls score wrong); <i>live</i> "
                 "are user-written requests; <i>multi-turn</i> runs simulated tool APIs over several turns. " if extended or cats else "")
+             + ("gpt-oss-120b: 82/100 simple and 87/100 multiple, but 0/200 on parallel and parallel-multiple, whose items "
+                "want 2 to 8 calls in one reply: gpt-oss's harmony format ends the turn at its first tool call, so it always "
+                "returns exactly one (the parsers are set right). On the 200 one-call items it scores 84.5%. "
+                if any("gptoss" in g["bench"] for g in shown) else "")
              + "Seconds per call: BFCL's client-side time per request, from the single-stream pass when there is one "
                "(else with 16 requests in flight); a multi-turn turn sums every call of the turn.</div>")
     h.append(license_footer(seen))
@@ -2086,6 +2095,7 @@ def kv_capacity(run_dir: str) -> dict:
 
 
 def longctx_section(rows: list[dict], specs: dict, run_dir: str) -> str:
+    rows = [r for r in rows if split(r["bench"])[0] not in LONGCTX_DROPPED]
     groups = uc_groups(rows, "longctx")
     shown = [g for g in groups.values() if any(p in g["passes"] for p, _ in CTX_PASSES)
              or any(r.get("acc.qualitybench.needle.think-off") is not None for r in g["rows"]) or g["evals"]]

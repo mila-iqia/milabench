@@ -130,7 +130,7 @@ def patch_pooling_metrics():
 
 def run_retrieval_pass(bench_argv, spec):
     flag = benchserve._flag
-    base = f"http://{flag(bench_argv, '--host', '127.0.0.1')}:{flag(bench_argv, '--port', '8000')}"
+    base = f"http://{flag(bench_argv, '--host', '127.0.0.1')}:{flag(bench_argv, '--port', benchserve.default_port())}"
     model = flag(bench_argv, "--served-model-name") or flag(bench_argv, "--model")
     cfg = benchserve._milabench_config()
     name = f"{cfg.get('name', 'retrieval')}"

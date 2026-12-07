@@ -596,6 +596,9 @@ def _options(overlay: dict) -> list[str]:
     return argv
 
 
+from benchmate.benchserve.tools import default_port  # noqa: E402  (the server port: system options.serve.port)
+
+
 def _flag(argv, name, default=None):
     for i, arg in enumerate(argv):
         if arg == name and i + 1 < len(argv):
@@ -631,7 +634,7 @@ def run_eval(bench_argv, spec: dict, *, eval_tasks: str | None = None, output_na
     output_name: lm-eval output folder, next to the run's .data files (default ``<bench>.lm_eval``).
     """
     host = _flag(bench_argv, "--host", "127.0.0.1")
-    port = _flag(bench_argv, "--port", "8000")
+    port = _flag(bench_argv, "--port", default_port())
     model = _flag(bench_argv, "--served-model-name") or _flag(bench_argv, "--model")
     tokenizer = _flag(bench_argv, "--tokenizer") or _flag(bench_argv, "--model")
     # MILABENCH_DIR_RUNS is the root of every run: the answers go next to this run's .data files
@@ -649,7 +652,12 @@ def run_eval(bench_argv, spec: dict, *, eval_tasks: str | None = None, output_na
         "max_retries=3",
         f"timeout={spec.get('timeout', 3600)}",
     ])
-    gen_kwargs = ",".join(f"{k}={v}" for k, v in (spec.get("gen_kwargs") or {"max_gen_toks": 8192}).items())
+    gen = spec.get("gen_kwargs") or {"max_gen_toks": 8192}
+    # lm-eval parses --gen_kwargs as JSON as soon as it holds a "{": a nested value (chat_template_kwargs) needs JSON
+    if any(isinstance(v, (dict, list)) for v in gen.values()):
+        gen_kwargs = json.dumps(gen)
+    else:
+        gen_kwargs = ",".join(f"{k}={v}" for k, v in gen.items())
     wait_ready(f"http://{host}:{port}/v1/models", float(_flag(bench_argv, "--ready-check-timeout-sec", 3600)))
 
     for task in spec["tasks"]:
@@ -858,28 +866,28 @@ def _run_pass(bench_argv, spec, *, record, eval_tasks, **hooks):
         from benchmate.benchserve import quality
 
         folder, name = _pass_output("qualitybench", record)
-        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', '8000')}/v1/models",
+        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', default_port())}/v1/models",
                    float(_flag(bench_argv, "--ready-check-timeout-sec", 3600)))
         quality.run(bench_argv, spec["quality"] or {}, flag=_flag, output_dir=folder, name=name, push=push_metric)
     elif "swebench" in spec:
         from benchmate.benchserve import swebench
 
         folder, name = _pass_output("swebench", record)
-        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', '8000')}/v1/models",
+        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', default_port())}/v1/models",
                    float(_flag(bench_argv, "--ready-check-timeout-sec", 3600)))
         swebench.run(bench_argv, spec["swebench"] or {}, flag=_flag, output_dir=folder, name=name, push=push_metric)
     elif "terminalbench" in spec:
         from benchmate.benchserve import terminalbench
 
         folder, name = _pass_output("terminalbench", record)
-        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', '8000')}/v1/models",
+        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', default_port())}/v1/models",
                    float(_flag(bench_argv, "--ready-check-timeout-sec", 3600)))
         terminalbench.run(bench_argv, spec["terminalbench"] or {}, flag=_flag, output_dir=folder, name=name, push=push_metric)
     elif "bfcl" in spec:
         from benchmate.benchserve import bfcl
 
         folder, name = _pass_output("bfcl", record)
-        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', '8000')}/v1/models",
+        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', default_port())}/v1/models",
                    float(_flag(bench_argv, "--ready-check-timeout-sec", 3600)))
         bfcl.run(bench_argv, spec["bfcl"] or {}, flag=_flag, output_dir=folder, name=name, push=push_metric)
     elif "retrieval" in spec:

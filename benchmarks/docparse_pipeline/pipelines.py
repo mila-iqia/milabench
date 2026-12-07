@@ -61,10 +61,12 @@ class RapidOcr:
     needs = "image"
 
     def __init__(self, opts: dict):
-        from rapidocr import RapidOCR
+        from rapidocr import ModelType, OCRVersion, RapidOCR
 
-        params = {"Det.ocr_version": "PP-OCRv6", "Rec.ocr_version": "PP-OCRv6",
-                  "Det.model_type": opts.get("model_type", "medium"), "Rec.model_type": opts.get("model_type", "medium"),
+        # rapidocr 3.x wants its enums, not strings ("The value of Det.ocr_version must be Enum Type")
+        version, model_type = OCRVersion("PP-OCRv6"), ModelType(opts.get("model_type", "medium"))
+        params = {"Det.ocr_version": version, "Rec.ocr_version": version,
+                  "Det.model_type": model_type, "Rec.model_type": model_type,
                   "EngineConfig.onnxruntime.use_cuda": opts.get("device") == "cuda"}
         self.engine = RapidOCR(params=params)
 

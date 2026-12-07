@@ -135,7 +135,7 @@ def run(bench_argv, spec: dict, *, flag, output_dir: str, name: str, push) -> di
         raise FileNotFoundError(f"{folder}/test.jsonl missing: run the benchmark's prepare first")
 
     host = flag(bench_argv, "--host", "127.0.0.1")
-    port = flag(bench_argv, "--port", "8000")
+    port = flag(bench_argv, "--port", tools.default_port())
     model = flag(bench_argv, "--served-model-name") or flag(bench_argv, "--model")
     workers = int(spec.get("workers", 4))
     trajs = os.path.join(output_dir, "trajectories")
@@ -165,7 +165,7 @@ def run(bench_argv, spec: dict, *, flag, output_dir: str, name: str, push) -> di
     preds = os.path.join(trajs, "preds.json")
     run_id = f"{name}".replace("/", "_")
     harness = [tools.executable("swebench"), "eval", os.path.join(folder, "test.jsonl"), "-p", preds,
-               "-r", run_id, "-j", str(spec.get("eval_workers", workers))]
+               "--run-id", run_id, "-j", str(spec.get("eval_workers", workers))]  # the CLI has no -r
     print("SWEBENCH:", " ".join(harness), flush=True)
     # the harness drives the runtime through docker's API: podman serves it on its socket
     with tools.container_api(runtime) as api:

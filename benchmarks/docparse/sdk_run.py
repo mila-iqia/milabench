@@ -27,6 +27,7 @@ def mineru(base_url: str, model: str, options: dict):
     from mineru_vl_utils.post_process import json2md
     from PIL import Image
 
+    Image.MAX_IMAGE_PIXELS = None  # our own rendered pages (pages.render): large-format pages pass 179M pixels
     client = MinerUClient(backend="http-client", server_url=base_url, model_name=model, use_tqdm=False,
                           **options)
 

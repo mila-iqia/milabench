@@ -234,7 +234,7 @@ def main(argv=None):
     ap.add_argument("--served-model-name", default=None)
     ap.add_argument("--no-warmup", action="store_true")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--port", type=int, default=int(os.environ.get("MILABENCH_SERVE_PORT") or 8000))
     # serving-pack flags that do not apply here (a decision server has no KV cache or memory fraction)
     args, ignored = ap.parse_known_args(argv)
     if ignored:

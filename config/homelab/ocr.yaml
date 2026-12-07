@@ -171,6 +171,10 @@ homelab-docparse-deepseek-ocr2:
   weight: 1
   tags: [ocr-dedicated, bf16]
   url: https://huggingface.co/deepseek-ai/DeepSeek-OCR-2
+  # its no-repeat processor (deepseek_ocr:NGramPerReqLogitsProcessor) is written for the V1 runner's interface;
+  # vLLM 0.33's V2 runner rejects it ("not a subclass of ...gpu.sample...LogitsProcessor", 2026-12-02)
+  env:
+    VLLM_USE_V2_MODEL_RUNNER: "0"
   client:
     argv:
       --model: deepseek-ai/DeepSeek-OCR-2
@@ -179,12 +183,14 @@ homelab-docparse-deepseek-ocr2:
       deepseek-ai/DeepSeek-OCR-2: true
       --trust-remote-code: true
       --mm-processor-cache-gb: 0
+      # its config.json caps the context at 8192 (max_position_embeddings): 16384 failed vLLM's check (2026-12-02)
+      --max-model-len: 8192
       # its no-repeat n-gram processor (vLLM's port), set per request below
       --logits-processors: vllm.model_executor.models.deepseek_ocr:NGramPerReqLogitsProcessor
   docparse:
     render: {dpi: 144}
     output: deepseek
-    max_tokens: 8192
+    max_tokens: 7168  # the page's vision tokens (<= ~1.1k) + the reply fit the 8192 context
     temperature: 0.0
     prompt: "<|grounding|>Convert the document to markdown."
     extra_body:
@@ -224,6 +230,8 @@ homelab-docparse-paddleocr-vl16:
       --max-num-batched-tokens: 16384
       --no-enable-prefix-caching: true
       --mm-processor-cache-gb: 0
+      # PaddleOCR-VL's client sends mm_processor_kwargs per request: vLLM refuses them (400) without it
+      --trust-request-mm-kwargs: true
   docparse:
     adapter: paddleocr_vl
     sdk_options: {pipeline_version: v1.6}
@@ -279,6 +287,7 @@ homelab-docparse-mineru25-pro:
     argv:
       opendatalab/MinerU2.5-Pro-2605-1.2B: true
       --max-num-seqs: 64  # one request per block
+      --max-model-len: 8192  # its config.json cap (max_position_embeddings): 16384 failed (2026-12-02)
       --limit-mm-per-prompt: '{"image": 1, "video": 0}'
   docparse:
     adapter: mineru

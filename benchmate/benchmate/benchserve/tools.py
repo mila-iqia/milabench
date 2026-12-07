@@ -28,6 +28,12 @@ TOOLS = {
 PYTHON = "3.12"
 
 
+def default_port() -> str:
+    """The inference server port when argv has no --port: milabench's system ``options.serve.port``
+    (exported as MILABENCH_SERVE_PORT), 8000 outside milabench"""
+    return os.environ.get("MILABENCH_SERVE_PORT") or "8000"
+
+
 def root() -> str:
     base = os.environ.get("MILABENCH_DIR_DATA") or os.path.join(os.path.expanduser("~"), ".cache", "milabench")
     return os.path.join(base, "benchserve-tools")

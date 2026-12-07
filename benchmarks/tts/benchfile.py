@@ -3,7 +3,7 @@ import asyncio
 from milabench.pack import Package
 import milabench.commands as cmd
 from milabench.commands.executors import get_or_create_warden
-from milabench.commands.serving import InferenceServer
+from milabench.commands.serving import InferenceServer, with_serve_port
 from milabench.merge import merge
 from milabench.utils import assemble_options
 
@@ -117,7 +117,7 @@ class TTS(Package):
 
     def _client(self, *args, pack=None):
         main = self.dirs.code / self.main_script
-        return cmd.VoirCommand(cmd.PackCommand(pack or self, *args, *self.client_argv()), cwd=str(main.parent)).use_stdout()
+        return cmd.VoirCommand(cmd.PackCommand(pack or self, *args, *with_serve_port(self.client_argv())), cwd=str(main.parent)).use_stdout()
 
     def _pass_pack(self, spec):
         """A client pass as its own benchmark ``<name>.<pass>`` (own voir monitor and .data file)."""
@@ -132,15 +132,16 @@ class TTS(Package):
         return PassSequence(*(self._client("--pass", spec["name"], pack=self._pass_pack(spec)) for spec in passes))
 
     def build_run_plan(self):
-        client_argv = self.client_argv()
+        # the port: the client's --port if the config sets one, else the system's serve port
+        client_argv = with_serve_port(self.client_argv())
         server = InferenceServer(
             # stopped by a signal once the clients are done: its exit code is not a result
             self.copy(cmd.clone_with(self.config, {"tag": [*self.config["tag"], "server", "nolog"]})),
-            *self.server_argv(),
+            *with_serve_port(self.server_argv(), _flag(client_argv, "--port")),
             backend=self._section("server").get("backend", "vllm-omni"),
             command=self._section("server").get("command"),
             host=_flag(client_argv, "--host", "127.0.0.1"),
-            port=_flag(client_argv, "--port", 8000),
+            port=int(_flag(client_argv, "--port")),
             cwd=str(self.dirs.code),
         )
         service, stop = server.deploy()

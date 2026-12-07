@@ -303,10 +303,31 @@ def test_omni_plan():
     assert isinstance(plan, mod.OmniPlan) and plan.pack is pack
     assert isinstance(plan.service, OmniServer)
     assert plan.service.pack.config["tag"] == ["omni-flux", "server", "nolog"]
-    assert plan.service.argv()[-4:] == ["black-forest-labs/FLUX.1-dev", "--tensor-parallel-size", "2", "--omni"]
+    # the server listens where the client's --port points
+    assert plan.service.argv()[-6:] == ["black-forest-labs/FLUX.1-dev", "--tensor-parallel-size", "2", "--port", "8124",
+                                        "--omni"]
     assert plan.service.ready_url() == "http://127.0.0.1:8124/v1/models"
     assert plan.workload.pack is pack
     assert "--task" in plan.workload.argv() and "--omni" not in plan.workload.argv()
+
+
+def test_serving_port_from_system_config(monkeypatch):
+    """No --port in the benchmark config: server and clients both take the system's options.serve.port"""
+    from milabench import system
+
+    monkeypatch.delenv("MILABENCH_SERVE_PORT", raising=False)
+    token = system.system_global.set({"options": {"serve": {"port": 8321}}})
+    try:
+        mod, pack = _serving_bench({**BENCH, "client": {"argv": {"--model": "m"}}})
+        plan = pack.build_run_plan()
+    finally:
+        system.system_global.reset(token)
+
+    argv = [str(a) for a in plan.service.argv()]
+    assert argv[argv.index("--port") + 1] == "8321"
+    assert plan.service.ready_url() == "http://127.0.0.1:8321/v1/models"
+    client = [str(a) for a in plan.workload.argv()]
+    assert client[client.index("--port") + 1] == "8321"
 
 
 def test_serving_plan_one_client_per_pass():

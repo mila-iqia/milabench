@@ -93,6 +93,10 @@ def render(item: dict, settings: dict | None = None):
     renderer olmOCR uses); an image file is read as it is, then the same limits apply."""
     from PIL import Image
 
+    # the pages are the pinned benchmark slices, not untrusted uploads: a few large-format PDF pages render past
+    # PIL's decompression-bomb guard (247M and 324M pixels at 300 dpi vs 179M; 2026-12-02), and are scaled down
+    # by long_edge / max_pixels below
+    Image.MAX_IMAGE_PIXELS = None
     settings = settings or {}
     path = file_of(item)
     if path.lower().endswith(".pdf"):

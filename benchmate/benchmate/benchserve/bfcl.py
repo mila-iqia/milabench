@@ -193,7 +193,7 @@ def _deadline_s() -> float | None:
 
 def run(bench_argv, spec: dict, *, flag, output_dir: str, name: str, push) -> list[dict]:
     host = flag(bench_argv, "--host", "127.0.0.1")
-    port = flag(bench_argv, "--port", "8000")
+    port = flag(bench_argv, "--port", tools.default_port())
     model = flag(bench_argv, "--served-model-name") or flag(bench_argv, "--model")
     categories = _categories(spec)
     ids = pick_ids(categories, spec.get("every", 1))

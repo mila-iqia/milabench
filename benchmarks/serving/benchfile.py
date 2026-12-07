@@ -3,7 +3,7 @@ import asyncio
 from milabench.pack import Package
 import milabench.commands as cmd
 from milabench.commands.executors import get_or_create_warden
-from milabench.commands.serving import InferenceServer
+from milabench.commands.serving import InferenceServer, with_serve_port
 from milabench.merge import merge
 from milabench.utils import assemble_options
 
@@ -134,16 +134,17 @@ class Serving(Package):
 
     def inference_server(self):
         server = self._merged_section("server")
-        client_argv = self.client_argv()
+        # the port: the client's --port if the config sets one, else the system's serve port
+        client_argv = with_serve_port(self.client_argv())
         return InferenceServer(
             # stopped by a signal once the clients are done: its exit code is not a result
             self._tagged("server", "nolog"),
-            *self.server_argv(),
+            *with_serve_port(self.server_argv(), _flag(client_argv, "--port")),
             backend=server.get("backend", "vllm"),
             command=server.get("command"),
             entry=self.dirs.code / "atom_server_entry.py",
             host=_flag(client_argv, "--host", "127.0.0.1"),
-            port=_flag(client_argv, "--port", 8000),
+            port=int(_flag(client_argv, "--port")),
             cwd=str(self.dirs.code),
         )
 
@@ -151,7 +152,7 @@ class Serving(Package):
         pack = pack or self
         main = self.dirs.code / self.main_script
         return cmd.VoirCommand(
-            cmd.PackCommand(pack, *args, *self.client_argv()), cwd=str(main.parent)
+            cmd.PackCommand(pack, *args, *with_serve_port(self.client_argv())), cwd=str(main.parent)
         ).use_stdout()
 
     def pass_pack(self, spec):

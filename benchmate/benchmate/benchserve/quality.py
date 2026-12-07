@@ -258,7 +258,7 @@ def default_deadline(margin: float = 900) -> str | None:
 
 def run(bench_argv, spec: dict, *, flag, output_dir: str, name: str, push) -> list[dict]:
     host = flag(bench_argv, "--host", "127.0.0.1")
-    port = flag(bench_argv, "--port", "8000")
+    port = flag(bench_argv, "--port", tools.default_port())
     model = flag(bench_argv, "--served-model-name") or flag(bench_argv, "--model")
     tokenizer = flag(bench_argv, "--tokenizer") or flag(bench_argv, "--model")
     os.makedirs(output_dir, exist_ok=True)

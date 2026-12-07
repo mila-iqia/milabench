@@ -21,7 +21,7 @@ def run_docparse(bench_argv, spec):
     benchserve.current_pass = spec["name"]
     folder, name = benchserve._pass_output("docparse", False)
     host = benchserve._flag(bench_argv, "--host", "127.0.0.1")
-    port = benchserve._flag(bench_argv, "--port", "8000")
+    port = benchserve._flag(bench_argv, "--port", benchserve.default_port())
     benchserve.wait_ready(f"http://{host}:{port}/v1/models",
                           float(benchserve._flag(bench_argv, "--ready-check-timeout-sec", 3600)))
     model = benchserve._flag(bench_argv, "--served-model-name") or benchserve._flag(bench_argv, "--model")

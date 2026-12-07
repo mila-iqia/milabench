@@ -436,6 +436,18 @@ class Network:
 
 
 @dataclass
+class Serve:
+    # the port of the inference servers the benchmarks start (vLLM, SGLang, ...) and that their clients reach;
+    # every server launch and client reads it from here (system.yaml: options.serve.port, or
+    # MILABENCH_SERVE_PORT). llama.cpp picks a free port of its own
+    port: int = defaultfield("serve.port", int, 8000)
+
+
+def serve_port() -> int:
+    return option("serve.port", int, 8000)
+
+
+@dataclass
 class Report:
     lean: bool = defaultfield("report.lean", int, default=0)
 
@@ -447,6 +459,7 @@ class Options:
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
     torchrun: Torchrun = field(default_factory=Torchrun)
     network: Network = field(default_factory=Network)
+    serve: Serve = field(default_factory=Serve)
 
 @dataclass
 class GPUConfig:

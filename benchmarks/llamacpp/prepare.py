@@ -13,6 +13,8 @@ def main(argv):
     parser.add_argument("--file", required=True)
     parser.add_argument("--model", default=None, help="HF id of the client's tokenizer")
     parser.add_argument("--mode", default="host")
+    from main import add_sidecar_args, sidecar_files
+    add_sidecar_args(parser)
     args, _ = parser.parse_known_args(argv)
 
     from huggingface_hub import snapshot_download
@@ -20,10 +22,13 @@ def main(argv):
 
     path = download_gguf(args.repo, args.file)
     print(f"prepared {args.repo}/{args.file} -> {path}")
+    for _, repo, filename in sidecar_files(args):  # draft model / LoRA adapter
+        print(f"prepared {repo}/{filename} -> {download_gguf(repo, filename)}")
 
     # the bench client tokenizes with the original model's tokenizer
     tokenizer = args.model or args.repo
-    snapshot_download(tokenizer, allow_patterns=["*.json", "*.txt", "*.model", "*.tiktoken", "*.jinja"])
+    # *.py: tokenizers that are code in the repo (Qwen4: tokenization_qwen4.py, loaded with trust_remote_code)
+    snapshot_download(tokenizer, allow_patterns=["*.json", "*.txt", "*.model", "*.tiktoken", "*.jinja", "*.py"])
     print(f"prepared tokenizer {tokenizer}")
 
     # --real-text in the client argv (benchmate.benchserve)

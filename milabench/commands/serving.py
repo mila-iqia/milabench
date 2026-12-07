@@ -59,11 +59,15 @@ class ServerCommand(SingleCmdCommand):
 
     name = None
 
-    def __init__(self, pack, *server_argv, host="127.0.0.1", port=8000, **kwargs) -> None:
+    def __init__(self, pack, *server_argv, host="127.0.0.1", port=None, **kwargs) -> None:
         # setsid: the server spawns engine/worker processes, they are stopped as a group
         super().__init__(pack, **{"setsid": True, **kwargs})
         self.server_argv = list(server_argv)
         self.host = host
+        if port is None:
+            from ..system import serve_port
+
+            port = serve_port()
         self.port = port
         self.nnodes = 1
         self.ray_head = None
@@ -523,6 +527,18 @@ def cap_memory_fraction(argv: List) -> List:
             continue
         out.append(argv[i])
     return out
+
+
+def with_serve_port(argv: List, port=None) -> List:
+    """*argv* with ``--port <port>`` added (default: the system's ``options.serve.port``), unless it sets one.
+    A benchmark's server and clients both go through this, so they agree on the port"""
+    if any(str(a) == "--port" or str(a).startswith("--port=") for a in argv):
+        return list(argv)
+    if port is None:
+        from ..system import serve_port
+
+        port = serve_port()
+    return [*argv, "--port", str(port)]
 
 
 def _flag(argv, name, default=None):

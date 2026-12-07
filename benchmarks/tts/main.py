@@ -79,7 +79,7 @@ def arguments(argv):
     parser.add_argument("--pass", dest="pass_name", default=None)
     parser.add_argument("--mode", choices=["speech", "chat"], default="speech")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--port", type=int, default=int(os.environ.get("MILABENCH_SERVE_PORT") or 8000))
     parser.add_argument("--texts", choices=sorted(texts.SETS), default="short")
     parser.add_argument("--concurrency", type=int, default=1, help="requests in flight per step")
     parser.add_argument("--warmup", type=int, default=1, help="untimed steps first (graphs, caches)")

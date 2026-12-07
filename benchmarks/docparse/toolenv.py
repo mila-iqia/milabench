@@ -38,7 +38,10 @@ ENVS = {
         "specs": [],  # the checkout itself (pyproject: its pinned dependencies)
         # its lxml==4.9.1 has no linux-aarch64 wheel for Python 3.11 (a source build needs libxml2-dev, absent):
         # 4.9.4, the same 4.9 line, has one
-        "overrides": ["lxml==4.9.4"],
+        # its numpy==1.24.4 with an unpinned pyarrow resolves pyarrow 26, which needs NumPy 2 ("pyarrow requires
+        # NumPy 2.0 or newer"); 25.0.1 imports under 1.24 and is still >= 24 (datasets 5.2). Its evaluate==0.4.3
+        # imports huggingface_hub.HfFolder, gone in hub 1.x; 0.4.6 does not (2026-12-02: prepare failed on both)
+        "overrides": ["lxml==4.9.4", "pyarrow==25.0.1", "evaluate==0.4.6"],
         # its text metrics load evaluate's bleu / meteor and NLTK data from the network: fetched here, read
         # offline at run time (omnidocbench_env)
         "post": [["-c", "import nltk, evaluate; [nltk.download(p, quiet=True) for p in ('wordnet', 'punkt', "

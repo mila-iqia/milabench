@@ -108,27 +108,30 @@ def download_eval_datasets(tasks):
 
     from lm_eval.tasks import TaskManager, get_task_dict
 
-    print(f"Downloading lm-eval datasets: {tasks}")
-    include = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eval_tasks")
-    get_task_dict(tasks, TaskManager(include_path=include))
+    here = os.path.dirname(os.path.abspath(__file__))
+    # the RULER slice (../longctx/eval_tasks/longctx_ruler_*.yaml) generates its samples at run time with the
+    # served model's tokenizer: building it here, without one, asserts ("No tokenizer or pretrained provided")
+    # and stopped prepare before the model download (2026-11-30, 2026-12-04). Fetch what its generators read.
+    ruler = [t for t in tasks if os.path.basename(t).startswith("longctx_ruler")]
+    tasks = [t for t in tasks if t not in ruler]
+    if ruler:
+        import importlib.util
+
+        path = os.path.join(os.path.dirname(os.path.normpath(os.path.join(here, ruler[0]))), "longctx_ruler.py")
+        spec = importlib.util.spec_from_file_location("longctx_ruler", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        print(f"Preparing RULER data for: {ruler}")
+        module.prepare()
+    if tasks:
+        print(f"Downloading lm-eval datasets: {tasks}")
+        get_task_dict(tasks, TaskManager(include_path=os.path.join(here, "eval_tasks")))
 
 
 def main():
     args = arguments()
 
-    if args.hf_name:
-        download_hf_dataset(args.hf_name, args.hf_split)
-
-    if tasks := eval_tasks():
-        download_eval_datasets(tasks)
-
-    from benchmate.benchserve import prepare_text_corpus
-    prepare_text_corpus(sys.argv[1:], client_passes())
-
-    # QualityBench / SWE-bench passes: their tools, datasets and container images
-    from benchmate.benchserve import prepare_passes
-    prepare_passes()
-
+    # the weights first: a failing eval dataset or pass tool below must not leave the (offline) server without them
     model = args.model or args.server_model
     hf_aliases = {
         "Kimi-K3": "moonshotai/Kimi-K3",
@@ -143,6 +146,19 @@ def main():
     for draft in draft_models():
         print(f"Downloading draft model: {draft}")
         download_hf_model(draft)
+
+    if args.hf_name:
+        download_hf_dataset(args.hf_name, args.hf_split)
+
+    if tasks := eval_tasks():
+        download_eval_datasets(tasks)
+
+    from benchmate.benchserve import prepare_text_corpus
+    prepare_text_corpus(sys.argv[1:], client_passes())
+
+    # QualityBench / SWE-bench passes: their tools, datasets and container images
+    from benchmate.benchserve import prepare_passes
+    prepare_passes()
 
     # setup_flashinfer()
 

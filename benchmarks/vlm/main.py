@@ -30,7 +30,7 @@ def samples_hook(args, tokenizer, datasets):
 def run_vqa(bench_argv, spec):
     benchserve.current_pass = spec["name"]
     folder, name = benchserve._pass_output("vqa", False)
-    url = f"http://{benchserve._flag(bench_argv, '--host', '127.0.0.1')}:{benchserve._flag(bench_argv, '--port', '8000')}/v1/models"
+    url = f"http://{benchserve._flag(bench_argv, '--host', '127.0.0.1')}:{benchserve._flag(bench_argv, '--port', benchserve.default_port())}/v1/models"
     benchserve.wait_ready(url, float(benchserve._flag(bench_argv, "--ready-check-timeout-sec", 3600)))
     vqa.run(bench_argv, spec["vqa"] or {}, flag=benchserve._flag, output_dir=folder, name=name,
             push=benchserve.push_metric)

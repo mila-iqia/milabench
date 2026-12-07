@@ -586,6 +586,10 @@ class Package(BasePackage):
         # when the benchmark started (its max_duration runs from there), see commands/executors.py
         if getattr(self, "started_at", None):
             env["MILABENCH_STARTED_AT"] = str(self.started_at)
+        # the inference server port (system.yaml options.serve.port): the clients' default when argv has no --port
+        from .system import serve_port
+
+        env["MILABENCH_SERVE_PORT"] = str(serve_port())
         # wandb writes its run data in $WANDB_DIR/wandb (default: the cwd, i.e. the benchmark's code folder)
         env["WANDB_DIR"] = os.environ.get("WANDB_DIR", str(self.logdir))
 

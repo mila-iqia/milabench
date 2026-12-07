@@ -262,6 +262,7 @@ def main(argv=None):
     parser.add_argument("--quality-max-tokens", type=int, default=None,
                         help="a floor on every reply's max_tokens, thinking off too (quality.py's max_tokens)")
     parser.add_argument("--quality-tasks", default="gsm8k,ifeval,mmlu_pro,humaneval,mbpp,lcb")
+    add_sidecar_args(parser)
     args, rest = parser.parse_known_args(argv)
     args.backend = resolve_backend(args.backend)
     server_extra, client_argv = split_args(rest, [])
@@ -270,6 +271,7 @@ def main(argv=None):
         args.model = args.repo
 
     model_path = download_gguf(args.repo, args.file)
+    server_extra = [*sidecar_server_args(args), *server_extra]
 
     observer, monitor = prepare_voir()
     dataset = observer.loader(itertools.repeat(None), custom_step=False)
@@ -309,6 +311,32 @@ def main(argv=None):
     finally:
         server.shutdown()
     return 0
+
+
+def add_sidecar_args(parser):
+    """GGUF files loaded next to the model, each from --repo unless its own repo is given: a speculative draft
+    (an MTP head or a DFlash drafter: --model-draft, with the server's --spec-type) and a LoRA adapter (--lora)."""
+    parser.add_argument("--draft-file", default=None, help="draft GGUF: llama-server --model-draft")
+    parser.add_argument("--draft-repo", default=None, help="repo of --draft-file (default: --repo)")
+    parser.add_argument("--lora-file", default=None, help="LoRA adapter GGUF: llama-server --lora")
+    parser.add_argument("--lora-repo", default=None, help="repo of --lora-file (default: --repo)")
+
+
+def sidecar_files(args) -> list[tuple[str, str, str]]:
+    """(llama-server flag, repo, file) of each sidecar GGUF the options name."""
+    files = []
+    if args.draft_file:
+        files.append(("--model-draft", args.draft_repo or args.repo, args.draft_file))
+    if args.lora_file:
+        files.append(("--lora", args.lora_repo or args.repo, args.lora_file))
+    return files
+
+
+def sidecar_server_args(args) -> list[str]:
+    out = []
+    for flag, repo, filename in sidecar_files(args):
+        out += [flag, download_gguf(repo, filename)]
+    return out
 
 
 def quality_spec(args) -> dict:

@@ -239,7 +239,7 @@ def _remove_containers(ids: set[str]) -> None:
 def run(bench_argv, spec: dict, *, flag, output_dir: str, name: str, push) -> dict:
     runner = Runner(spec.get("runner"))
     host = flag(bench_argv, "--host", "127.0.0.1")
-    port = flag(bench_argv, "--port", "8000")
+    port = flag(bench_argv, "--port", tools.default_port())
     served = flag(bench_argv, "--served-model-name") or flag(bench_argv, "--model")
     endpoint = spec.get("endpoint") or f"http://{host}:{port}/v1"
     if runner.remote and re.match(r"https?://(127\.|localhost|0\.0\.0\.0)", endpoint):
