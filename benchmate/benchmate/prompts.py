@@ -2,6 +2,9 @@
 uses IMAGE_PROMPTS[i % len] with seed generation_seed(i), so the first images each benchmark keeps are the same
 prompts, in the same order, across models and engines, and their outputs compare side by side."""
 
+import json
+import os
+
 IMAGE_PROMPTS = [
     "a red fox in a snowy forest at golden hour, photorealistic",
     "a lighthouse on a rocky coast during a storm, dramatic clouds, oil painting",
@@ -21,3 +24,20 @@ def image_prompt(index: int) -> str:
 def generation_seed(index: int) -> int:
     """A fixed seed per generation index: the same prompt gets the same seed in every model."""
     return 1000 + index
+
+
+# Image editing (an input image + an English instruction -> an image): edit i of every model uses EDITS[i % len] with
+# seed generation_seed(i), so the outputs each benchmark keeps compare edit by edit. The inputs are four 1024x1024
+# Z-Image-Turbo outputs of the first four IMAGE_PROMPTS (benchserve/data/edits/edits.json: their provenance).
+EDIT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "benchserve", "data", "edits")
+EDITS = json.load(open(os.path.join(EDIT_DIR, "edits.json")))["edits"]
+
+
+def edit(index: int) -> dict:
+    """{kind, image, instruction} of edit *index*."""
+    return EDITS[index % len(EDITS)]
+
+
+def edit_input(image: str) -> str:
+    """Path of an edit's input image."""
+    return os.path.join(EDIT_DIR, image)

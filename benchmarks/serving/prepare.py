@@ -2,6 +2,7 @@
 
 from argparse import ArgumentParser
 from benchmate.hugginface import download_hf_dataset, download_hf_model
+import os
 import subprocess
 import sys
 
@@ -16,6 +17,7 @@ def arguments():
     parser.add_argument('--dataset-path', type=str, help='Path to HuggingFace dataset')
     parser.add_argument('--hf-name', type=str, help='HuggingFace dataset name')
     parser.add_argument('--hf-split', type=str, default=None, help='Dataset split to use')
+    parser.add_argument('--chat-template', type=str, default=None, help='Server chat template file')
 
     args, _ = parser.parse_known_args(argv)
     return args
@@ -128,6 +130,29 @@ def download_eval_datasets(tasks):
         get_task_dict(tasks, TaskManager(include_path=os.path.join(here, "eval_tasks")))
 
 
+def split_argv():
+    """(server argv, client argv): this script's argv is ``<server argv> -- <client argv>`` (benchfile)."""
+    argv = sys.argv[1:]
+    if "--" in argv:
+        return argv[: argv.index("--")], argv[argv.index("--") + 1:]
+    return argv, []
+
+
+def write_chat_template(path, model):
+    """A server --chat-template file that does not exist: the model's own template (e.g. Nemotron-3.5-Rerank's model
+    card serves it with the tokenizer's template written to a file). Relative to this folder, the server's working
+    directory."""
+    if not path or os.path.exists(path):
+        return
+    from transformers import AutoTokenizer
+
+    template = AutoTokenizer.from_pretrained(model).get_chat_template()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(template)
+    print(f"chat template of {model} -> {path}")
+
+
 def main():
     args = arguments()
 
@@ -141,7 +166,11 @@ def main():
     model = hf_aliases.get(model, model)
     if model is None:
         raise SystemExit("prepare: no model found in server positional or --model")
-    download_hf_model(model)
+    if os.path.isdir(model):
+        print(f"model {model}: a local folder, nothing to download")
+    else:
+        download_hf_model(model)
+    write_chat_template(args.chat_template, model)
 
     for draft in draft_models():
         print(f"Downloading draft model: {draft}")
@@ -156,9 +185,10 @@ def main():
     from benchmate.benchserve import prepare_text_corpus
     prepare_text_corpus(sys.argv[1:], client_passes())
 
-    # QualityBench / SWE-bench passes: their tools, datasets and container images
+    # every client pass kind's tools, datasets and models (benchmate.benchserve.kinds)
     from benchmate.benchserve import prepare_passes
-    prepare_passes()
+    server_argv, client_argv = split_argv()
+    prepare_passes(server_argv=server_argv, client_argv=client_argv)
 
     # setup_flashinfer()
 

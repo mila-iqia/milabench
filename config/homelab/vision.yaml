@@ -6,7 +6,7 @@
 # Inkling) run these image passes in their own entry there (img1 ... vqa, same settings as below). Here: the
 # 32 GB-card set's small Gemma 4 (its own server profile), then dedicated VLMs that are not in the suite.
 #
-# benchmarks/vlm = benchmarks/serving's package (milabench runs the vLLM server) with its own client:
+# benchmarks/serving (milabench runs the vLLM server) with the vision passes (benchmate.benchserve.vqa):
 #
 #   img1 / img8      a DocVQA page + its question, 64 tokens out, 1 / 8 users: time per image, TTFT = the
 #                    image's encode + prefill (prompt tokens = text + image tokens, from the server's usage)
@@ -73,14 +73,14 @@ _vision_settings_reasoning:
 # --- Gemma 4 E2B / E4B BF16 (Apache-2.0): the small end, per-layer embeddings (~2B / ~4B effective) ---
 homelab-vlm-gemma4-e2b-bf16:
   inherits: homelab-vllm-gemma4-e2b-bf16
-  definition: ../../benchmarks/vlm
+  definition: ../../benchmarks/serving
   tags: [vision]
   server: {argv: {<<: *vision_server}}
   client: {argv: {<<: *vision_client}, passes: *vision_passes}
 
 homelab-vlm-gemma4-e4b-bf16:
   inherits: homelab-vllm-gemma4-e4b-bf16
-  definition: ../../benchmarks/vlm
+  definition: ../../benchmarks/serving
   tags: [vision]
   server: {argv: {<<: *vision_server}}
   client: {argv: {<<: *vision_client}, passes: *vision_passes}
@@ -91,7 +91,7 @@ homelab-vlm-gemma4-e4b-bf16:
 
 _vlm_vllm:
   inherits: _serving_vllm
-  definition: ../../benchmarks/vlm
+  definition: ../../benchmarks/serving
   enabled: false
   tags: [vision]
   server: {argv: {<<: *vision_server}}

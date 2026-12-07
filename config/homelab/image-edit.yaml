@@ -3,13 +3,13 @@
 # for a 128 GB unified-memory card (DGX Spark, GB10). Run on its own (-c homelab/image-edit.yaml); no other
 # config includes it.
 #
-#   homelab-comfyui-edit-*   ComfyUI (benchmarks/comfyui_edit: the ComfyUI pack's driver, one input image +
+#   homelab-comfyui-edit-*   ComfyUI (benchmarks/comfyui --edits: the ComfyUI driver, one input image +
 #                            instruction per generation): Qwen-Image 2.1 (+ Turbo), Qwen-Image-Edit 2511
 #                            (+ Lightning), FLUX.2 klein 4B / 9B, FLUX.2 dev, FLUX.1 Kontext dev;
 #                            later (newer ComfyUI): FLUX 3 Klein, MiniMax H3-Image, Fibo 2.0 edit
-#   homelab-omni-edit-*      vLLM-Omni /v1/images/edits (benchmarks/omni_edit): the same edits on the other engine
+#   homelab-omni-edit-*      vLLM-Omni /v1/images/edits (benchmarks/serving, images --task edit): the same edits on the other engine
 #
-# Inputs and edits: benchmarks/comfyui_edit/edits.json. Four 1024x1024 input images (the first four shared
+# Inputs and edits: benchmate/benchmate/benchserve/data/edits/edits.json (benchmate.prompts.edit). Four 1024x1024 input images (the first four shared
 # prompts' Z-Image-Turbo outputs from homelab-comfyui-z-image-turbo, Apache-2.0 model) and eight English
 # instructions (attribute, weather, add, replace, remove, style, text, time of day), two per image. Edit i
 # uses edits[i % 8] and seed benchmate.prompts.generation_seed(i) in every model and engine; each bench keeps
@@ -39,10 +39,12 @@ include:
 
 _comfyui_edit:
   inherits: _comfyui
-  definition: ../../benchmarks/comfyui_edit
   tags:
     - image-edit
   enabled: false
+  argv:
+    # each generation edits the next input of the shared edit set (benchmate.prompts.edit)
+    --edits: true
 
 # -----------------------------------------------------------------------------
 # Qwen-Image 2.1 (Sep 2026, ~7B DiT + Qwen3-VL 8B encoder): one model for generation and editing (the input as
@@ -471,16 +473,18 @@ homelab-comfyui-edit-fibo2-turbo-int8:
       - STEPS=4
 
 # -----------------------------------------------------------------------------
-# vLLM-Omni (benchmarks/omni_edit: POST /v1/images/edits, the same edits / seeds / 1024x1024 / steps as the
+# vLLM-Omni (images client --task edit: POST /v1/images/edits, the same edits / seeds / 1024x1024 / steps as the
 # ComfyUI entries, so the two engines compare directly). Diffusers repos, downloaded by the prepare step.
 # -----------------------------------------------------------------------------
 
 _omni_edit:
   inherits: _omni
-  definition: ../../benchmarks/omni_edit
   tags:
     - image-edit
   enabled: false
+  client:
+    argv:
+      --task: edit
 
 # Qwen-Image 2.1 BF16 (QwenImage21Pipeline): image.yaml's homelab-omni-qwen-image-21-bf16 snapshot (33 GB)
 homelab-omni-edit-qwen-image-21-bf16:

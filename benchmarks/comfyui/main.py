@@ -12,6 +12,14 @@ Workflow JSONs contain placeholder strings patched at submit time:
 
 --input REPO:FILE (or a local path) links an input file (a LoadImage image) into COMFY_ROOT/input under its
 basename: --set INPUT=<basename> names it in the workflow.
+
+--edits: image editing (image in + instruction in -> image out). Generation i edits benchmate.prompts.edit(i) (an
+input image and an English instruction) with seed generation_seed(i), the same edits as vLLM-Omni's (benchserve
+images --task edit), so the outputs each bench keeps (prompts.json: file -> instruction) compare edit by edit.
+Its workflows take two more placeholders:
+  "__IMAGE__"          -> the edit's input image, staged in ComfyUI's input/ folder (LoadImage)
+  "...__PROMPT__..."   -> the edit's instruction
+gen_seconds then covers the whole edit (image load, text / vision encoding, VAE encode, sampling, decode).
 """
 import itertools
 import json
@@ -116,7 +124,22 @@ def patch(node, sets, seed, prompt=None):
 
 # generations so far: generation i uses the shared prompt i and seed i (benchmate.prompts), the same in every
 # image model, so their kept outputs compare prompt by prompt
-_generation = {"index": 0}
+_generation = {"index": 0, "edits": False}
+
+# edit inputs in ComfyUI's input/ folder (LoadImage reads from there), apart from the user's own files
+STAGED_PREFIX = "milabench_edit_"
+
+
+def stage_edit_inputs():
+    """Copy the edit set's input images into ComfyUI's input/ folder."""
+    from benchmate.prompts import EDITS, edit_input
+
+    dest = os.path.join(COMFY_ROOT, "input")
+    os.makedirs(dest, exist_ok=True)
+    for name in sorted({e["image"] for e in EDITS}):
+        target, src = os.path.join(dest, STAGED_PREFIX + name), edit_input(name)
+        if not os.path.exists(target) or os.path.getmtime(target) < os.path.getmtime(src):
+            shutil.copy2(src, target)
 
 
 class ComfyServer:
@@ -161,11 +184,14 @@ class ComfyServer:
 
 
 def submit_prompt(server, workflow, sets):
-    from benchmate.prompts import generation_seed, image_prompt
+    from benchmate.prompts import edit, generation_seed, image_prompt
 
     index = _generation["index"]
     _generation["index"] += 1
     seed, prompt = generation_seed(index), image_prompt(index)
+    if _generation["edits"]:
+        item = edit(index)
+        prompt, sets = item["instruction"], {**sets, "__IMAGE__": STAGED_PREFIX + item["image"]}
     text = open(workflow).read()
     graph = patch(json.loads(text), sets, seed, prompt)
     resp = http_json(
@@ -289,7 +315,21 @@ def main(argv=None):
     parser.add_argument(
         "--no-observer", action="store_true", help="skip voir/observer (bring-up)"
     )
+    parser.add_argument("--edits", action="store_true",
+                        help="image editing: each generation edits the next input image of the shared edit set")
+    parser.add_argument("--keep", type=int, default=None,
+                        help="outputs kept for the report (default: 4, --edits: one per edit)")
     args, _ = parser.parse_known_args(argv)
+
+    global KEEP_OUTPUTS
+    if args.edits:
+        from benchmate.prompts import EDITS
+
+        _generation["edits"] = True
+        stage_edit_inputs()
+        KEEP_OUTPUTS = int(os.environ.get("MILABENCH_KEEP_OUTPUTS", len(EDITS)))
+    if args.keep is not None:
+        KEEP_OUTPUTS = args.keep
 
     fetch_models(args.model)
     fetch_inputs(args.inputs)

@@ -1,7 +1,6 @@
 """Classic OCR / document-conversion pipelines on the docparse page sets: no server, the engine runs here.
 
-Same passes, page sets, scorers and metrics as benchmarks/docparse (its pages.py / scoring.py / client.py are
-imported from there), so a pipeline and a served VLM land on the same chart:
+Same passes, page sets, scorers and metrics as benchmarks/docparse (benchmate.benchserve.docparse: its pages, scoring and client), so a pipeline and a served VLM land on the same chart:
 
     {mode: speed, concurrency: N}    the fixed 56-page set, N worker processes (each its own engine)
     {mode: quality, tier, tasks}     the scored slices, 8 workers
@@ -18,12 +17,10 @@ from argparse import ArgumentParser
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-sys.path.insert(1, os.path.join(HERE, "..", "docparse"))
 
 from benchmate import benchserve  # noqa: E402
 
-import client  # noqa: E402  (benchmarks/docparse)
-import pages  # noqa: E402
+from benchmate.benchserve.docparse import client, pages  # noqa: E402
 import pipelines  # noqa: E402
 
 

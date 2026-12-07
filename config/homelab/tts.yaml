@@ -3,8 +3,8 @@
 #
 # Every model is served by vLLM-Omni (`vllm serve <model> --omni`, the homelab-omni venv: vllm 0.33.0 +
 # vllm-omni 0.33.0rc1 on aarch64) with its stock deploy file (auto-selected from the model type). The client
-# is benchmarks/tts (POST /v1/audio/speech, or /v1/chat/completions with audio out for the omni models).
-# Inputs are the pinned English texts of benchmarks/tts/texts.py (short assistant replies, narration
+# is benchmarks/serving's speech kind (benchmate.benchserve.speech: POST /v1/audio/speech, or /v1/chat/completions with audio out for the omni models).
+# Inputs are the pinned English texts of benchmate/benchmate/benchserve/speech_texts.py (short assistant replies, narration
 # paragraphs, assistant questions); each model speaks in a preset voice or a fixed voice-design prompt
 # (no voice cloning: no reference recording to pin).
 #
@@ -42,9 +42,10 @@ include:
 
 _tts:
   inherits: _defaults
-  definition: ../../benchmarks/tts
+  definition: ../../benchmarks/serving
   group: tts
   install_group: homelab-omni
+  requirements: omni  # vLLM-Omni (benchmarks/serving/requirements.omni.toml)
   enabled: false  # only leaf jobs enable
   num_machines: 1
   max_duration: 3600
@@ -70,8 +71,9 @@ _tts:
       # its CUDA graph capture ran past it (2026-11-23). 20 min for every model; a healthy start is unaffected
       --stage-init-timeout: 1200
   client:
+    kind: speech  # benchmate.benchserve.speech: every pass sends speech / chat requests
     argv:
-      --mode: speech
+      --task: speech
       --warmup: 1
       --ready-check-timeout-sec: 3600
     passes:
@@ -221,7 +223,7 @@ _voice_omni:
     - voice
   client:
     argv:
-      --mode: chat
+      --task: chat
       --max-tokens: 256
     passes:
       - {name: reply,    argv: {--concurrency: 1, --max-steps: 16}}

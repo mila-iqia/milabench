@@ -24,7 +24,7 @@ import urllib.request
 from typing import List
 
 from ..utils import select_nodes
-from . import ListCommand, SingleCmdCommand, CmdCommand, clone_with, count_command_errors, max_node_count, node_address
+from . import ListCommand, SequenceCommand, SingleCmdCommand, CmdCommand, clone_with, count_command_errors, max_node_count, node_address
 from .executors import get_or_create_warden
 
 
@@ -740,13 +740,13 @@ class TRTLLMServer(ServerCommand):
 
 
 class SystemOneServer(ServerCommand):
-    """Decision models behind ``POST /v1/systemone``: benchmarks/decision's engine_server.py in the pack's venv
+    """Decision models behind ``POST /v1/systemone``: benchmate.benchserve.systemone_server in the pack's venv
     (the model's own engine / runtime, see its --adapter)"""
 
     name = "systemone"
 
     def launcher(self):
-        return [self.python, os.path.join(str(self.pack.dirs.code), "engine_server.py")]
+        return [self.python, "-m", "benchmate.benchserve.systemone_server"]
 
 
 class RawServer(ServerCommand):
@@ -777,3 +777,30 @@ def InferenceServer(pack, *server_argv, backend="vllm", command=None, **kwargs) 
     if cls is not AtomServer:
         kwargs.pop("entry", None)
     return cls(pack, *server_argv, **kwargs)
+
+
+class PassSequence(SequenceCommand):
+    """Client passes, one after the other, against the same server (or the same engine).
+
+    Unlike ``SequenceCommand`` a failed pass (e.g. out of memory at the longest context) does not skip the
+    following ones: each pass is its own result. If the server dies, ``Service`` stops the workload."""
+
+    async def execute(self, warden=None, resource_cleaner=True, with_gpu_warden=True, **kwargs):
+        error_count = 0
+
+        def on_message(msg):
+            nonlocal error_count
+            if msg.event == "error":
+                error_count += 1
+            if msg.event == "end":
+                error_count += int(msg.data.get("return_code", 0) != 0)
+
+        loop = asyncio.get_running_loop()
+        loop._callbacks.append(on_message)
+        try:
+            with get_or_create_warden(warden, with_gpu_warden=with_gpu_warden, resource_cleaner=resource_cleaner) as warden:
+                for executor in self.executors:
+                    await executor.execute(**{**self._kwargs, **kwargs}, warden=warden)
+        finally:
+            loop._callbacks.remove(on_message)
+        return error_count

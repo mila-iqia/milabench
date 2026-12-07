@@ -2,19 +2,12 @@
 entry runs as its own benchmark (``<name>.<pass>``, its own .data file and GPU / power samples), like the
 serving benches' passes, so the report reads both the same way."""
 
-import importlib.util
-import os
-
 import milabench.commands as cmd
+from milabench.commands.serving import PassSequence
 from milabench.pack import Package
 
-_spec = importlib.util.spec_from_file_location(
-    "serving_benchfile", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving", "benchfile.py"))
-_serving = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_serving)
 
-
-class PipelinePlan(_serving.PassSequence):
+class PipelinePlan(PassSequence):
     """The passes one after the other; NJobs / PerGPU copy the plan onto each job's pack: rebuild it."""
 
     def __init__(self, bench, *executors):
@@ -38,8 +31,11 @@ class DocParsePipeline(Package):
         return (self.config.get("client") or {}).get("passes") or []
 
     def pass_pack(self, spec):
+        from benchmate.benchserve.kinds import KINDS
+
         name = spec["name"]
-        quality = (spec.get("docparse") or {}).get("mode", "quality") == "quality"
+        # quality passes report scores, not a rate (the docparse kind's rule)
+        quality = KINDS["docparse"].is_score(spec)
         tag = [f"{self.config['tag'][0]}.{name}", *self.config["tag"][1:], *(["nolog"] if quality else [])]
         return self.copy(cmd.clone_with(self.config, {"name": f"{self.config['name']}.{name}", "tag": tag}))
 

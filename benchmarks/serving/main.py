@@ -1,7 +1,8 @@
 """Serving benchmark client: milabench runs the inference server (milabench.commands.serving) and waits for it.
 
-The client (vLLM's serving benchmark, --real-text, lm-eval passes, ``--mode`` / ``--pass`` selection) is
-benchmate.benchserve; this pack adds its own lm-eval tasks.
+The client (``--mode`` / ``--pass`` selection, one client per pass kind: vLLM's serving benchmark, lm-eval,
+QualityBench, docparse, vqa, retrieval, decision, speech, images, ...) is benchmate.benchserve (kinds.py); this pack
+adds its own lm-eval tasks.
 """
 
 import os

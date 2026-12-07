@@ -97,7 +97,7 @@ _llm_passes:
           tasks: {gsm8k: full, ifeval: full, mmlu_pro: full, humaneval: full, mbpp: full, lcb: {tier: full, max_tokens: 32768}, logprobs: full, bfcl: full, needle: full}
       - &bfcl_ext_off {name: bfcl-ext, bfcl: {every: 2, threads: 16, thinking: ["off"]}}
       - &bfcl_lat_off {name: bfcl-lat, bfcl: {categories: [simple_python, parallel_multiple, multi_turn_base], every: 10, threads: 1, thinking: ["off"]}}
-      # task paths relative to the serving client's cwd (benchmarks/serving or benchmarks/vlm)
+      # task paths relative to the serving client's cwd (benchmarks/serving)
       - &ruler_off
         name: ruler
         eval:
@@ -114,7 +114,7 @@ _llm_passes:
       - &terminalbench {name: terminalbench, terminalbench: {tasks: full, harness: terminus-2, attempts: 1, workers: 4, timeout_multiplier: 1.0, thinking: null, temperature: 0.6, max_tokens: 16384, context: 65536}}
       - &conc32 {name: conc32, argv: {--max-concurrency: 32, --num-warmups: 32, --num-prompts: 160, --random-input-len: 1024, --random-output-len: 512}}
 
-    # hybrids that read images: the same, plus the image passes (benchmarks/vlm's client, chat endpoint)
+    # hybrids that read images: the same, plus the image passes (benchmate.benchserve.vqa, chat endpoint)
     hybrid_vlm: &llm_hybrid_vlm
       - *single
       - *fill4k
@@ -782,7 +782,7 @@ homelab-llamacpp-xbai-o4-q8-quality:
 # --- Qwen3.6-35B-A3B NVFP4, MTP 3-token draft (its built-in MTP head) ---
 homelab-vllm-qwen36-35b-a3b-nvfp4-mtp:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -817,7 +817,7 @@ homelab-vllm-qwen36-35b-a3b-nvfp4-mtp:
 # reasoning_effort "off" in its template, so the hybrid passes work unchanged. ---
 homelab-vllm-qwen4-35b-a3b-fp8-mtp:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -899,7 +899,7 @@ homelab-vllm-nemotron3-nano-30b-a3b-nvfp4:
 # detected from the drafter's config) ---
 homelab-vllm-gemma4-26b-a4b-nvfp4-mtp:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -924,7 +924,7 @@ homelab-vllm-gemma4-26b-a4b-nvfp4-mtp:
 # --- Qwen3.8-27B NVFP4, DFlash 2 block-diffusion drafter (8-token block = 7 draft tokens) ---
 homelab-vllm-qwen38-27b-nvfp4-dflash2:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -979,7 +979,7 @@ homelab-sglang-qwen38-27b-nvfp4-dflash2:
 # --- Qwen3.6-27B NVFP4, no draft ---
 homelab-vllm-qwen36-27b-nvfp4:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1069,7 +1069,7 @@ homelab-vllm-qwen3-coder-next-nvfp4:
 # model card (b12x: Blackwell kernels for its 2-bit experts) ---
 homelab-vllm-nemotron35-bolt-74b-a9b-24gb-dflash:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1128,7 +1128,7 @@ homelab-vllm-nemotron3-super-120b-a12b-nvfp4-mtp:
 # counterpart of the 26B-A4B entry ---
 homelab-vllm-gemma4-31b-nvfp4-mtp:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1184,7 +1184,7 @@ homelab-vllm-kimi-linear-48b-a3b-awq:
 # fits a 32 GB card), Meta's DFlash drafter (16-token blocks = 15 draft tokens) ---
 homelab-vllm-muse-glimmer-30b-nvfp4-dflash:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1223,7 +1223,7 @@ homelab-vllm-muse-glimmer-30b-nvfp4-dflash:
 # still reasons): scored thinking on, as Muse Glimmer. ---
 homelab-vllm-inkling2-mini-dspark:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1271,7 +1271,7 @@ homelab-vllm-inkling2-mini-dspark-effort-none:
 # built-in MTP head (3 draft tokens), as in LG's model card. EXAONE license (its own terms) ---
 homelab-vllm-exaone45-33b-awq-mtp:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1304,7 +1304,7 @@ homelab-vllm-exaone45-33b-awq-mtp:
 # 4-bit quality reference against the post-training NVFP4 of homelab-vllm-gemma4-31b-nvfp4-mtp ---
 homelab-vllm-gemma4-31b-qat-w4a16-mtp:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1330,7 +1330,7 @@ homelab-vllm-gemma4-31b-qat-w4a16-mtp:
 # --- Gemma 4 31B FP8 block-scaled (31 GB): the 8-bit upper bound of the 4-bit entries ---
 homelab-vllm-gemma4-31b-fp8-mtp:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1376,7 +1376,7 @@ homelab-vllm-qwen3-coder-next-fp8:
 # LiLiCorr was trained against the 24GB build, so compare its speed with the 24GB entry's quality only ---
 homelab-vllm-nemotron35-bolt-74b-a9b-nvfp4-w4a16:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1402,7 +1402,7 @@ homelab-vllm-nemotron35-bolt-74b-a9b-nvfp4-w4a16:
 # --- Qwen3.8-27B FP8, Qwen's own release (29 GB), same DFlash 2 drafter as the NVFP4 entry ---
 homelab-vllm-qwen38-27b-fp8-dflash2:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1426,7 +1426,7 @@ homelab-vllm-qwen38-27b-fp8-dflash2:
 # --- Muse Glimmer 30B FP8 block-scaled (32 GB: Spark-class memory), same drafter as the NVFP4 entry ---
 homelab-vllm-muse-glimmer-30b-fp8-dflash:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1456,7 +1456,7 @@ homelab-vllm-muse-glimmer-30b-fp8-dflash:
 # --- EXAONE 4.5 33B FP8, LG's own release (38 GB: Spark-class memory), same MTP head as the AWQ entry ---
 homelab-vllm-exaone45-33b-fp8-mtp:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1484,7 +1484,7 @@ homelab-vllm-exaone45-33b-fp8-mtp:
 # NVFP4 entries lose against. Bandwidth-bound on a GB10 (273 GB/s): ~5 tok/s a stream before the drafter ---
 homelab-vllm-qwen38-27b-bf16-dflash2:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:
@@ -1509,7 +1509,7 @@ homelab-vllm-qwen38-27b-bf16-dflash2:
 # NVFP4 entries (and no NVFP4 kernels: tells them apart from the drafter if the NVFP4 entry hangs again) ---
 homelab-vllm-muse-glimmer-30b-bf16-dflash:
   inherits: _llm_vllm
-  definition: ../../benchmarks/vlm  # the serving client plus the image passes
+  definition: ../../benchmarks/serving  # vision: image throughput passes + vqa passes
   enabled: true
   weight: 1
   tags:

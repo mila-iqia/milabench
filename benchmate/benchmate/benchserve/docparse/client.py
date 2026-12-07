@@ -45,9 +45,9 @@ import subprocess
 import tempfile
 import time
 
-import pages
-import scoring
-import toolenv
+from . import pages
+from . import scoring
+from . import toolenv
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 

@@ -24,8 +24,8 @@ import shutil
 import subprocess
 import tempfile
 
-import pages
-import toolenv
+from . import pages
+from . import toolenv
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 

@@ -19,7 +19,7 @@ TOOLS = {
     "mini-swe-agent": {"spec": "mini-swe-agent==2.4.6", "bin": "mini-extra"},
     "swebench": {"spec": "swebench==5.0.2", "bin": "swebench"},
     # Decision Index (decision models: typed choice / yes-no / score questions), the public suite's rebuild and
-    # scoring kit; its http engine talks to benchmarks/decision's /v1/systemone server
+    # scoring kit; its http engine talks to benchserve.systemone_server's /v1/systemone
     "decision-index": {"spec": "decision-index[rebuild] @ git+https://github.com/apolinario/decision-index"
                                "@25c6ec7b6b5f44a216c63c3a700de3a9c6d6699d",
                        "bin": "decision-index"},

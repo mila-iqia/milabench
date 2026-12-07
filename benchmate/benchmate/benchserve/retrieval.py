@@ -243,3 +243,30 @@ def run(base: str, model: str, spec: dict, *, name: str, output: str | None, pus
         with open(output, "w") as f:
             json.dump(details, f, indent=1)
     return summaries
+
+
+# ---------------------------------------------------------------------------
+# Pass kind ``retrieval`` (benchserve.kinds); the speed passes are throughput passes (benchserve.pooling)
+# ---------------------------------------------------------------------------
+
+
+def run_pass(bench_argv, spec, ctx):
+    from benchmate import benchserve
+    from benchmate.benchserve.kinds import _wait
+
+    flag = benchserve._flag
+    base = f"http://{flag(bench_argv, '--host', '127.0.0.1')}:{flag(bench_argv, '--port', benchserve.default_port())}"
+    model = flag(bench_argv, "--served-model-name") or flag(bench_argv, "--model")
+    cfg = benchserve._milabench_config()
+    name = f"{cfg.get('name', 'retrieval')}"
+    runs = os.path.join(os.environ.get("MILABENCH_DIR_RUNS", "."), cfg.get("run_name", ""))
+    output = os.path.join(runs, f"{name}.retrieval.json")
+    _wait(bench_argv)
+    # client.retrieval: the model's defaults (query / document format), under the pass' own keys
+    options = {**((cfg.get("client") or {}).get("retrieval") or {}), **(spec["retrieval"] or {})}
+    run(base, model, options, name=name, output=output, push=benchserve.push_metric)
+
+
+def prepare_passes(specs, ctx):
+    for spec in specs:
+        prepare(spec["retrieval"] or {})

@@ -426,23 +426,28 @@ def real_text_samples(args, tokenizer, datasets):
     return None
 
 
-def prepare_passes(passes=None):
-    """For a pack's prepare.py: install the tools and data of the QualityBench / SWE-bench passes
-    (the runs are offline). passes: default ``client_passes()`` (MILABENCH_CONFIG)."""
+def prepare_passes(passes=None, *, server_argv=(), client_argv=()):
+    """For a pack's prepare.py: the tools, datasets and models of the client passes (the runs are offline), each
+    kind's ``prepare_passes`` (benchserve.kinds). passes: default ``client_passes()`` (MILABENCH_CONFIG)."""
+    from benchmate.benchserve.kinds import KINDS, PrepareContext, kind_of
+
+    cfg = _milabench_config()
     passes = client_passes() if passes is None else passes
-    for spec in passes or []:
-        if "quality" in spec:
-            from benchmate.benchserve import quality
-            quality.prepare(spec["quality"] or {})
-        if "swebench" in spec:
-            from benchmate.benchserve import swebench
-            swebench.prepare(spec["swebench"] or {})
-        if "terminalbench" in spec:
-            from benchmate.benchserve import terminalbench
-            terminalbench.prepare(spec["terminalbench"] or {})
-        if "bfcl" in spec:
-            from benchmate.benchserve import bfcl
-            bfcl.prepare(spec["bfcl"] or {})
+    if passes is None:
+        # an entry without passes runs its client.kind once (e.g. images): prepare that
+        passes = [{"name": cfg.get("name")}] if kind_of({}, cfg) else []
+    ctx = PrepareContext(list(server_argv), list(client_argv), cfg)
+    by_kind = {}
+    for spec in passes:
+        if kind := kind_of(spec, cfg):
+            by_kind.setdefault(kind.key, []).append(spec)
+    for key, specs in by_kind.items():
+        KINDS[key].prepare_passes(specs, ctx)
+    # throughput passes on the image request sets (vLLM custom_image): built from the VQA slices
+    from benchmate.benchserve import vqa
+
+    if "vqa" not in by_kind and vqa.needs_image_sets(client_argv, passes):
+        vqa.prepare([])
 
 
 def needs_text_corpus(argv, passes=()) -> bool:
@@ -450,6 +455,11 @@ def needs_text_corpus(argv, passes=()) -> bool:
     ``--dataset-name sharegpt`` without its own ``--dataset-path``."""
     for args in [list(argv), *(_options(spec.get("argv")) for spec in passes or [])]:
         if "--real-text" in args:
+            return True
+        # pooling backends sample real text unless --retrieval-text random (benchserve.pooling)
+        from benchmate.benchserve.pooling import BACKENDS
+
+        if _flag(args, "--backend") in BACKENDS and _flag(args, "--retrieval-text", "real") == "real":
             return True
         if _flag(args, "--dataset-name") == "sharegpt" and not _flag(args, "--dataset-path"):
             return True
@@ -501,9 +511,16 @@ def _patch_vllm_bench(bench):
     original_get_samples = bench.get_samples
 
     def get_samples(args, tokenizer):
-        if _samples_hook is not None:
-            samples = _samples_hook(args, tokenizer, datasets)
-            if samples is not None:
+        from benchmate.benchserve import pooling
+
+        # vLLM's custom datasets (the image request sets, benchserve.vqa): a relative path is in the data folder
+        if args.dataset_name in ("custom_image", "custom") and args.dataset_path and not os.path.isabs(args.dataset_path):
+            from benchmate.benchserve.vqa import data_path
+
+            args.dataset_path = data_path(args.dataset_path)
+
+        for hook in (_samples_hook, pooling.samples):
+            if hook is not None and (samples := hook(args, tokenizer, datasets)) is not None:
                 return samples
 
         samples = real_text_samples(args, tokenizer, datasets)
@@ -529,6 +546,11 @@ def _patch_vllm_bench(bench):
         return original(*args, **kwargs)
 
     bench.calculate_metrics = new_calculate_metrics
+
+    # pooling backends (embeddings, rerank): their metrics function, not calculate_metrics
+    from benchmate.benchserve import pooling
+
+    pooling.patch_metrics(bench)
 
     # --prefix-cache cold: the request functions add a fresh cache_salt (serve.py looks them up in this dict)
     funcs = getattr(bench, "ASYNC_REQUEST_FUNCS", None)
@@ -567,6 +589,9 @@ def benchmark(argv, *, samples_hook=None, parser_hook=None):
     parser = ArgumentParser()
     bench.add_cli_args(parser)
     add_real_text_options(parser)
+    from benchmate.benchserve import pooling
+
+    pooling.add_options(parser)
     if parser_hook is not None:
         parser_hook(parser)
 
@@ -789,16 +814,13 @@ class PassRecorder:
 recorder = PassRecorder()
 
 
-# pass kinds that report scores (accuracy, solve rate), not a rate: lm-eval, QualityBench, SWE-bench agent,
-# Terminal-Bench, BFCL (bfcl.py), retrieval quality (benchmarks/retrieval's client runs those passes itself)
-SCORE_PASSES = ("eval", "quality", "swebench", "terminalbench", "bfcl", "retrieval")
-
-
 def pass_context(spec: dict) -> int | None:
     """Tokens one request of a throughput pass needs (prompt + reply), from its argv overlay; None when the pass
     does not say (score passes, image datasets)."""
+    from benchmate.benchserve.kinds import KINDS
+
     argv = spec.get("argv") or {}
-    if "quality" in spec or "eval" in spec:
+    if any(key in KINDS for key in spec):
         return None
 
     def num(key):
@@ -821,7 +843,10 @@ def fits_context(spec: dict, max_model_len) -> bool:
 
 
 def is_score_pass(spec: dict) -> bool:
-    return any(kind in spec for kind in SCORE_PASSES)
+    """The pass reports scores, not a rate (benchserve.kinds)."""
+    from benchmate.benchserve.kinds import is_score_pass as score
+
+    return score(spec, _milabench_config())
 
 
 def client_passes(mode: str = "all", name: str | None = None) -> list[dict] | None:
@@ -858,43 +883,14 @@ def _pass_output(kind: str, record: bool) -> tuple[str, str]:
 
 
 def _run_pass(bench_argv, spec, *, record, eval_tasks, **hooks):
-    if "eval" in spec:
-        cfg = _milabench_config()
-        output_name = f"{cfg.get('name', 'vllm')}.{current_pass or 'eval'}.lm_eval" if record else None
-        run_eval(bench_argv, spec["eval"], eval_tasks=eval_tasks, output_name=output_name)
-    elif "quality" in spec:
-        from benchmate.benchserve import quality
+    """One pass: its kind's client (benchserve.kinds), or vLLM's serving benchmark with the pass' argv overlay."""
+    from benchmate.benchserve.kinds import PassContext, kind_of
 
-        folder, name = _pass_output("qualitybench", record)
-        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', default_port())}/v1/models",
-                   float(_flag(bench_argv, "--ready-check-timeout-sec", 3600)))
-        quality.run(bench_argv, spec["quality"] or {}, flag=_flag, output_dir=folder, name=name, push=push_metric)
-    elif "swebench" in spec:
-        from benchmate.benchserve import swebench
-
-        folder, name = _pass_output("swebench", record)
-        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', default_port())}/v1/models",
-                   float(_flag(bench_argv, "--ready-check-timeout-sec", 3600)))
-        swebench.run(bench_argv, spec["swebench"] or {}, flag=_flag, output_dir=folder, name=name, push=push_metric)
-    elif "terminalbench" in spec:
-        from benchmate.benchserve import terminalbench
-
-        folder, name = _pass_output("terminalbench", record)
-        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', default_port())}/v1/models",
-                   float(_flag(bench_argv, "--ready-check-timeout-sec", 3600)))
-        terminalbench.run(bench_argv, spec["terminalbench"] or {}, flag=_flag, output_dir=folder, name=name, push=push_metric)
-    elif "bfcl" in spec:
-        from benchmate.benchserve import bfcl
-
-        folder, name = _pass_output("bfcl", record)
-        wait_ready(f"http://{_flag(bench_argv, '--host', '127.0.0.1')}:{_flag(bench_argv, '--port', default_port())}/v1/models",
-                   float(_flag(bench_argv, "--ready-check-timeout-sec", 3600)))
-        bfcl.run(bench_argv, spec["bfcl"] or {}, flag=_flag, output_dir=folder, name=name, push=push_metric)
-    elif "retrieval" in spec:
-        # benchmarks/retrieval's main.py runs these passes; anywhere else they would fall through to a throughput run
-        raise SystemExit(f"pass {spec.get('name')!r}: retrieval passes run under benchmarks/retrieval's client")
-    else:
+    kind = kind_of(spec, _milabench_config())
+    if kind is None:
         benchmark([*bench_argv, *_options(spec.get("argv"))], **hooks)
+    else:
+        kind.run_pass(bench_argv, spec, PassContext(record=record, eval_tasks=eval_tasks, hooks=hooks))
 
 
 def run_passes(bench_argv, passes: list[dict], *, record: bool = False, eval_tasks: str | None = None, **hooks):
@@ -905,7 +901,7 @@ def run_passes(bench_argv, passes: list[dict], *, record: bool = False, eval_tas
     global current_pass
 
     for spec in passes:
-        current_pass = spec["name"]
+        current_pass = spec.get("name")
         print(f"=== pass {current_pass}", flush=True)
         if not record:
             _run_pass(bench_argv, spec, record=False, eval_tasks=eval_tasks, **hooks)
@@ -1079,7 +1075,20 @@ def main(argv=None, **kwargs):
     args, bench_argv = parser.parse_known_args(argv)
     bench_argv = later_pass_ready_timeout(bench_argv, args.pass_name)
 
+    from benchmate.benchserve.kinds import kind_of
+
+    cfg = _milabench_config()
+    passes = client_passes(args.mode, args.pass_name)
+    if passes is None and kind_of({}, cfg) is not None:
+        # no passes, a client.kind: that kind once, under the entry's own name
+        passes = [{}]
+
+    if passes and all(getattr(kind_of(spec, cfg), "own_monitor", False) for spec in passes):
+        # speech, images: the pass runs its own voir observer (step loop, early stop)
+        run_passes(bench_argv, passes, **kwargs)
+        return
+
     observer, bench_monitor = make_observer()
 
     with bench_monitor():
-        run_client(bench_argv, client_passes(args.mode, args.pass_name), **kwargs)
+        run_client(bench_argv, passes, **kwargs)

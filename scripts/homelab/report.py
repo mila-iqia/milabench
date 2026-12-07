@@ -75,9 +75,40 @@ QUANT_TAGS = {"fp8": "FP8", "nvfp4": "NVFP4", "mxfp4": "MXFP4", "awq": "AWQ 4-bi
               "bf16": "BF16", "gguf": "GGUF"}
 
 
+def flavor(cfg: dict) -> str:
+    """What kind of benchmark an entry is, by the name of the pack it used to have: its definition folder, except
+    for benchmarks/serving (its client kind, requirements set and passes: omni, omni_edit, tts, decision, docparse,
+    vlm, retrieval, or serving) and ComfyUI's --edits (comfyui_edit). Runs from before the merge carry the old
+    folders: the same names."""
+    definition = os.path.basename(str(cfg.get("definition", "")).rstrip("/"))
+    argv = cfg.get("argv") or {}
+    if definition == "comfyui":
+        return "comfyui_edit" if argv.get("--edits") else "comfyui"
+    if definition != "serving":
+        return definition
+    client = cfg.get("client") or {}
+    client_argv = client.get("argv") or {}
+    passes = client.get("passes") or []
+    if client.get("kind") == "images":
+        return "omni_edit" if client_argv.get("--task") == "edit" else "omni"
+    if client.get("kind") == "speech":
+        return "tts"
+    if cfg.get("requirements") == "decision" or (cfg.get("server") or {}).get("backend") == "systemone":
+        return "decision"
+    keys = {key for spec in passes for key in spec}
+    datasets = {(spec.get("argv") or {}).get("--dataset-name") for spec in passes} | {client_argv.get("--dataset-name")}
+    if "docparse" in keys:
+        return "docparse"
+    if "retrieval" in keys or client_argv.get("--backend") in ("openai-embeddings", "vllm-rerank"):
+        return "retrieval"
+    if "vqa" in keys or "custom_image" in datasets:
+        return "vlm"
+    return "serving"
+
+
 def describe(cfg: dict) -> dict:
     """What a benchmark runs, in words: engine, precision, workload, and what its rate counts."""
-    definition = os.path.basename(cfg.get("definition", ""))
+    definition = flavor(cfg)
     tags = set(cfg.get("tags") or [])
     argv = cfg.get("argv") or {}
     server = (cfg.get("server") or {}).get("argv") or {}

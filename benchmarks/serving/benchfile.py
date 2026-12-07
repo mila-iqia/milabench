@@ -1,49 +1,8 @@
-import asyncio
-
 from milabench.pack import Package
 import milabench.commands as cmd
-from milabench.commands.executors import get_or_create_warden
-from milabench.commands.serving import InferenceServer, with_serve_port
+from milabench.commands.serving import InferenceServer, PassSequence, _flag, with_serve_port
 from milabench.merge import merge
 from milabench.utils import assemble_options
-
-
-def _flag(argv, name, default=None):
-    """Last value of ``name`` in argv (``name value`` or ``name=value``)"""
-    for i, arg in enumerate(argv):
-        arg = str(arg)
-        if arg == name and i + 1 < len(argv):
-            default = argv[i + 1]
-        elif arg.startswith(name + "="):
-            default = arg.split("=", 1)[1]
-    return default
-
-
-class PassSequence(cmd.SequenceCommand):
-    """The client passes, one after the other, against the same server.
-
-    Unlike ``SequenceCommand`` a failed pass (e.g. out of memory at the longest context) does not skip the
-    following ones: each pass is its own result. If the server dies, ``Service`` stops the workload."""
-
-    async def execute(self, warden=None, resource_cleaner=True, with_gpu_warden=True, **kwargs):
-        error_count = 0
-
-        def on_message(msg):
-            nonlocal error_count
-            if msg.event == "error":
-                error_count += 1
-            if msg.event == "end":
-                error_count += int(msg.data.get("return_code", 0) != 0)
-
-        loop = asyncio.get_running_loop()
-        loop._callbacks.append(on_message)
-        try:
-            with get_or_create_warden(warden, with_gpu_warden=with_gpu_warden, resource_cleaner=resource_cleaner) as warden:
-                for executor in self.executors:
-                    await executor.execute(**{**self._kwargs, **kwargs}, warden=warden)
-        finally:
-            loop._callbacks.remove(on_message)
-        return error_count
 
 
 class InferencePlan(cmd.Service):
@@ -65,16 +24,32 @@ class InferencePlan(cmd.Service):
         return pack.build_run_plan()
 
 
+# packages installed without their declared dependencies, per requirements set: VoxCPM 2 (vLLM-Omni serves it
+# through voxcpm.core) pins dill, fsspec, omegaconf and tomlkit below this venv's versions and pulls its demo app
+# (gradio, funasr, modelscope, datasets); what inference needs is in requirements.omni.toml
+NO_DEPS = {"omni": ["voxcpm==2.0.3"]}
+
+
 class Serving(Package):
-    """Serving benchmark: milabench runs the inference server (milabench.commands.serving),
-    main.py is only the client (vLLM's serving benchmark, lm-eval passes).
+    """Serving benchmark: milabench runs the inference server (milabench.commands.serving), main.py is only the
+    client: benchmate.benchserve, one process per ``client.passes`` entry, each pass its kind's client
+    (benchmate.benchserve.kinds: vLLM's serving benchmark, lm-eval, QualityBench, SWE-bench, Terminal-Bench, BFCL,
+    docparse, vqa, retrieval, decision, speech, images).
 
     Everything backend specific (launcher, flags, environment, multi-node layout) lives in the server
-    commands; this file only reads the config. Meant to replace benchmarks/vllm."""
+    commands; this file only reads the config. Replaces benchmarks/vllm.
+
+    Environments: ``requirements.toml`` (vLLM), or the entry's ``requirements: <name>`` set:
+    ``omni`` (vLLM-Omni: images, video, speech), ``decision`` (transformers, the System One server)."""
 
     base_requirements = "requirements.in"
     prepare_script = "prepare.py"
     main_script = "main.py"
+
+    async def install(self):
+        await super().install()
+        for package in NO_DEPS.get(self.requirements_set, []):
+            await self.pip_install("--no-deps", package)
 
     def make_env(self):
         env = super().make_env()
@@ -159,11 +134,12 @@ class Serving(Package):
         """A client pass as its own benchmark: ``<name>.<pass>``, tagged with the pass name.
 
         Its own voir monitor and .data file (``<name>.<pass>.<job>.data``), so ``milabench report`` lists every
-        load point and its power on its own row. Scoring passes (lm-eval, QualityBench, SWE-bench) report
-        scores, not a rate: nolog, or the report counts them as failed runs."""
+        load point and its power on its own row. Scoring passes (benchmate.benchserve.kinds: lm-eval, QualityBench,
+        docparse quality, vqa, ...) report scores, not a rate: nolog, or the report counts them as failed runs."""
+        from benchmate.benchserve.kinds import is_score_pass
+
         name = spec["name"]
-        # lm-eval / QualityBench / SWE-bench report scores, not a rate
-        extra = ["nolog"] if any(kind in spec for kind in ("eval", "quality", "swebench", "terminalbench", "bfcl")) else []
+        extra = ["nolog"] if is_score_pass(spec, self.config) else []
         tag = [f"{self.config['tag'][0]}.{name}", *self.config["tag"][1:], *extra]
         return self.copy(cmd.clone_with(self.config, {"name": f"{self.config['name']}.{name}", "tag": tag}))
 

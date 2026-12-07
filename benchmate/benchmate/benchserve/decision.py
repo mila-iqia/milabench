@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""Decision-model client: milabench runs the System One server (engine_server.py, or a model's own server), this is
-the client. Two pass kinds, both against ``POST /v1/systemone``:
+"""Decision-model passes (pass kinds ``decision`` and ``load``, benchserve.kinds): milabench runs the System One
+server (benchserve.systemone_server, or a model's own server), this is the client, against ``POST /v1/systemone``:
 
     - name: di-quick
       decision: {rows: quick}        # Decision Index public suite through the kit's http engine, then its scorer:
@@ -14,7 +14,7 @@ the client. Two pass kinds, both against ``POST /v1/systemone``:
 
 Data: ``$MILABENCH_DECISION_INDEX`` (default ``$MILABENCH_DIR_DATA/decision-index``) holds ``suite-0.3/`` (the rebuilt
 public suite) and ``sample-6000.jsonl.gz``. The kit runs from its own venv (benchmate.benchserve.tools,
-"decision-index"); prepare.py installs it.
+"decision-index"), installed by prepare_passes.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ def rows_path(rows: str | None) -> str | None:
         return None
     path = os.path.join(data_dir(), ROWS[rows]) if rows in ROWS else rows
     if not os.path.exists(path):
-        raise SystemExit(f"decision rows {rows!r}: {path} is missing (rebuild the suite, see prepare.py)")
+        raise SystemExit(f"decision rows {rows!r}: {path} is missing (rebuild the suite, see prepare_passes)")
     return path
 
 
@@ -226,32 +226,38 @@ def run_load_pass(bench_argv, spec):
     return summary
 
 
-# --- entry ----------------------------------------------------------------------------------------------
+# --- pass kinds ``decision`` and ``load`` (benchserve.kinds) ---------------------------------------------
 
 
-def main(argv):
-    argv = list(argv[1:])
-    parser = ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--pass", dest="pass_name", default=None)
-    args, rest = parser.parse_known_args(argv)
-    specs = benchserve.client_passes("all", args.pass_name) if args.pass_name else (benchserve.client_passes("all") or [])
-    if not specs:
-        raise SystemExit("decision: no client passes configured (client.passes)")
-    rest = benchserve.later_pass_ready_timeout(rest, args.pass_name)
-    base, _ = _base_and_model(rest)
-    cfg = benchserve._milabench_config()
-    _, bench_monitor = benchserve.make_observer()
-    with bench_monitor():
-        benchserve.wait_ready(f"{base}/v1/models", float(benchserve._flag(rest, "--ready-check-timeout-sec", 3600)))
-        for spec in specs:
-            benchserve.current_pass = spec.get("name")
-            if "decision" in spec:
-                run_decision_pass(rest, spec, cfg.get("name", "decision"), benchserve.push_metric)
-            elif "load" in spec:
-                run_load_pass(rest, spec)
-            else:
-                raise SystemExit(f"decision: pass {spec.get('name')!r} has neither decision nor load")
+def run_pass(bench_argv, spec, ctx):
+    from benchmate.benchserve.kinds import _wait
+
+    _wait(bench_argv)
+    run_decision_pass(bench_argv, spec, benchserve._milabench_config().get("name", "decision"), benchserve.push_metric)
 
 
-if __name__ == "__main__":
-    main(sys.argv)
+def run_load(bench_argv, spec, ctx):
+    from benchmate.benchserve.kinds import _wait
+
+    _wait(bench_argv)
+    run_load_pass(bench_argv, spec)
+
+
+def prepare_passes(specs, ctx):
+    """The Decision Index kit (its own venv) and the suite. The suite is not downloaded: it is rebuilt once from its
+    43 upstream datasets (~7 GB, ~17 GB of work space, an hour or more) and kept in $MILABENCH_DECISION_INDEX
+    (default $MILABENCH_DIR_DATA/decision-index)::
+
+        decision-index suite rebuild --work work
+        decision-index suite import --dir suite-0.3 --rows work/artifacts/benchmark-suite/release-v2-rebuilt/selected-rows.jsonl.gz \\
+            --added-rows .../release-v2-rebuilt/added-rows.jsonl.gz --gsm8k-rows .../release-v3-rebuilt/gsm8k-rows.jsonl.gz
+        decision-index suite sample --dir suite-0.3 --n 6000 --out sample-6000.jsonl.gz
+
+    (cais/hle is gated: accept its terms on the Hub first.) The suite is not redistributable: keep it on the machine.
+    """
+    tools.ensure("decision-index")
+    data = data_dir()
+    missing = [p for p in ("suite-0.3", ROWS["quick"]) if not os.path.exists(os.path.join(data, p))]
+    if missing:
+        raise SystemExit(f"Decision Index suite missing in {data}: {missing}. Rebuild it once "
+                         "(benchmate.benchserve.decision.prepare_passes).")

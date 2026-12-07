@@ -27,6 +27,7 @@ def main(argv=None):
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import quarantine
+    from report import flavor
 
     quarantined = quarantine.benches(quarantine.load())
     excluded = {b for b in args.exclude.split(",") if b}
@@ -36,7 +37,7 @@ def main(argv=None):
             continue
         client = cfg.get("client") or {}
         passes = [p["name"] for p in client.get("passes") or []]
-        entry = {"bench": name, "passes": passes, "definition": os.path.basename(cfg.get("definition", "")),
+        entry = {"bench": name, "passes": passes, "definition": flavor(cfg),
                  "tags": sorted(set(cfg.get("tags", [])))}
         if name in quarantined:
             entry["skipped"] = f"quarantined ({quarantined[name].get('kind')}): {quarantined[name].get('reason')}"

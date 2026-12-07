@@ -280,27 +280,18 @@ def test_serving_plan_single_client():
 
 
 def test_omni_plan():
-    mod = _load(ROOT / "benchmarks" / "omni" / "benchfile.py", "omni_benchfile")
-    from test_vllm_variants import _make_vllm_pack
-    from milabench.merge import merge
-
-    class Bench(mod.Omni):
-        def copy(self, config):
-            return type(self)(merge(self.config, config), core=self.core)
-
-    class Mod:
-        VLLM = Bench
-
+    """vLLM-Omni entries are serving entries: images client kind, the omni requirements set"""
     config = {
-        **BENCH, "name": "omni-flux", "tag": ["omni-flux"], "definition": str(ROOT / "benchmarks" / "omni"),
+        **BENCH, "name": "omni-flux", "tag": ["omni-flux"], "requirements": "omni",
         "system": {**BENCH["system"], "arch": "cuda"},
         "server": {"backend": "vllm-omni", "argv": {"black-forest-labs/FLUX.1-dev": True, "--tensor-parallel-size": 2}},
-        "client": {"argv": {"--task": "t2i", "--steps": 20, "--port": 8124}},
+        "client": {"kind": "images", "argv": {"--task": "t2i", "--steps": 20, "--port": 8124}},
     }
-    pack = _make_vllm_pack(Mod, config)
+    mod, pack = _serving_bench(config)
     plan = pack.build_run_plan()
 
-    assert isinstance(plan, mod.OmniPlan) and plan.pack is pack
+    assert isinstance(plan, mod.InferencePlan) and plan.pack is pack
+    assert pack.requirements_set == "omni"
     assert isinstance(plan.service, OmniServer)
     assert plan.service.pack.config["tag"] == ["omni-flux", "server", "nolog"]
     # the server listens where the client's --port points

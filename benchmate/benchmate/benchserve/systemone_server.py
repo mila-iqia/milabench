@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """System One over HTTP for any decision model: the model's own code behind ``POST /v1/systemone``.
 
-    python engine_server.py <model: Hub id or folder> --adapter ADAPTER [--engine module:Class] [--option key=value ...]
+    python -m benchmate.benchserve.systemone_server <model: Hub id or folder> --adapter ADAPTER [--engine module:Class] [--option key=value ...]
         [--path SUBDIR] [--device cuda] [--served-model-name NAME] [--host 127.0.0.1] [--port 8000]
 
 Adapters (how the model is called; each is the path the model's card evaluates with):

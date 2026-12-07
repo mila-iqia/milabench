@@ -210,15 +210,16 @@ _llamacpp_serving:
       # real text, not random token ids: random ids change the measured performance
       --real-text: true
 
-# vLLM-Omni diffusion serving (benchmarks/omni): `vllm serve <model> --omni` run by milabench, the client
-# times each generation (gen_seconds, img_per_s: same metrics as _comfyui, on the same settings).
+# vLLM-Omni diffusion serving (benchmarks/serving, client kind images: benchmate.benchserve.images): `vllm serve
+# <model> --omni` run by milabench, the client times each generation (gen_seconds, img_per_s: same metrics as _comfyui, on the same settings).
 # Own venv (vllm + vllm-omni of the same version). Lossless multi-GPU (--tensor-parallel-size, --usp)
 # and lossy step caching (--cache-backend cache_dit) are server flags: see multigpu.yaml / the *-cachedit benches.
 _omni:
   inherits: _defaults
-  definition: ../../benchmarks/omni
+  definition: ../../benchmarks/serving
   group: omni
   install_group: homelab-omni
+  requirements: omni  # vLLM-Omni (benchmarks/serving/requirements.omni.toml)
   enabled: false
   num_machines: 1
   max_duration: 3600
@@ -238,6 +239,7 @@ _omni:
     backend: vllm-omni
     argv: {}
   client:
+    kind: images  # benchmate.benchserve.images (--task t2i | t2v | edit)
     argv:
       --warmup: 1
       --max-steps: 31  # must exceed voir stop (30) so voir closes its final step

@@ -518,3 +518,32 @@ def run(bench_argv, spec: dict, *, flag, output_dir: str, name: str, push) -> li
         if summary["errors"] == len(items):
             raise RuntimeError(f"vqa {task}: every request failed ({results[0]['error']})")
     return summaries
+
+
+# ---------------------------------------------------------------------------
+# Pass kind ``vqa`` (benchserve.kinds)
+# ---------------------------------------------------------------------------
+
+
+def run_pass(bench_argv, spec, ctx):
+    from benchmate import benchserve
+    from benchmate.benchserve.kinds import _wait
+
+    folder, name = benchserve._pass_output("vqa", ctx.record)
+    _wait(bench_argv)
+    run(bench_argv, spec["vqa"] or {}, flag=benchserve._flag, output_dir=folder, name=name, push=benchserve.push_metric)
+
+
+def prepare_passes(specs, ctx):
+    prepare([spec["vqa"] or {} for spec in specs])
+
+
+def needs_image_sets(client_argv, passes) -> bool:
+    """A throughput pass reads one of the image request sets (``--dataset-name custom_image``, a relative path)."""
+    from benchmate.benchserve import _flag, _options
+
+    for argv in [list(client_argv), *([*client_argv, *_options(p.get("argv"))] for p in passes or [])]:
+        path = _flag(argv, "--dataset-path")
+        if _flag(argv, "--dataset-name") == "custom_image" and path and not os.path.isabs(path):
+            return True
+    return False

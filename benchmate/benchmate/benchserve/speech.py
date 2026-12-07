@@ -2,7 +2,7 @@
 """Text-to-speech / voice-assistant client: milabench runs ``vllm serve <model> --omni`` (backend vllm-omni,
 milabench.commands.serving), this script sends the pinned English texts (texts.py) and times the audio.
 
-Modes:
+Tasks (--task):
   speech  POST /v1/audio/speech (TTS models). Streaming (default): raw PCM over HTTP, the first chunk gives
           the time to first audio. --no-stream: one WAV per request.
   chat    POST /v1/chat/completions with modalities [text, audio] (omni models: the voice-assistant turn).
@@ -17,7 +17,8 @@ gen_seconds, audio_seconds, rtf_x = audio_seconds / gen_seconds (> 1: faster tha
 GPU, server idle) and the corpus word error rate against the input text is recorded (chat: against the
 model's own text answer, i.e. whether the voice says what the model wrote).
 
-Client passes (client.passes in the config, ``--pass <name>``): the pass' argv overlays the shared client argv.
+Pass kind ``speech`` (benchserve.kinds; an entry's ``client.kind: speech`` makes it the kind of its passes): the
+pass' argv overlays the shared client argv.
 """
 import base64
 import io
@@ -34,50 +35,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import texts  # noqa: E402
-
-
-# ---------------------------------------------------------------------------
-# Config: shared client argv + the pass overlay
-# ---------------------------------------------------------------------------
-
-
-def _milabench_config():
-    try:
-        return json.loads(os.environ.get("MILABENCH_CONFIG", "{}"))
-    except ValueError:
-        return {}
-
-
-def _options(overlay):
-    argv = []
-    for key, value in (overlay or {}).items():
-        if value is True:
-            argv.append(key)
-        elif value is not False and value is not None:
-            argv += [key, str(value)]
-    return argv
-
-
-def pass_overlay(name):
-    """argv of the client pass *name* (the arch variant's passes replace the shared ones)."""
-    if not name:
-        return []
-    cfg = _milabench_config()
-    arch = cfg.get("system", {}).get("arch", "cuda")
-    variant = ((cfg.get("variants") or {}).get(arch) or {}).get("client") or {}
-    passes = variant.get("passes") or (cfg.get("client") or {}).get("passes") or []
-    for spec in passes:
-        if spec["name"] == name:
-            return _options(spec.get("argv"))
-    raise SystemExit(f"no client pass named {name!r} in {[spec['name'] for spec in passes]}")
+from benchmate.benchserve import speech_texts as texts
 
 
 def arguments(argv):
     parser = ArgumentParser()
-    parser.add_argument("--pass", dest="pass_name", default=None)
-    parser.add_argument("--mode", choices=["speech", "chat"], default="speech")
+    parser.add_argument("--task", choices=["speech", "chat"], default="speech")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=int(os.environ.get("MILABENCH_SERVE_PORT") or 8000))
     parser.add_argument("--texts", choices=sorted(texts.SETS), default="short")
@@ -103,8 +66,6 @@ def arguments(argv):
     # the server side's, ignored here
     parser.add_argument("--ready-check-timeout-sec", type=float, default=None)
     args, _ = parser.parse_known_args(argv)
-    if args.pass_name:
-        args, _ = parser.parse_known_args([*argv, *pass_overlay(args.pass_name)])
     return args
 
 
@@ -243,6 +204,8 @@ def keep_output(args, result):
         index = _kept["count"]
     import soundfile as sf
 
+    from benchmate.benchserve import _milabench_config
+
     name = _milabench_config().get("name") or "tts"
     dest = os.path.join(run_dir, f"{name}.outputs")
     os.makedirs(dest, exist_ok=True)
@@ -258,14 +221,14 @@ def keep_output(args, result):
 class Workload:
     def __init__(self, args):
         self.args = args
-        self.items = texts.SETS["questions" if args.mode == "chat" else args.texts]
+        self.items = texts.SETS["questions" if args.task == "chat" else args.texts]
         self.index = 0
         self.lock = threading.Lock()
         self.spoken = {}
         self.takes = {}  # item -> first result, for --wer
 
     def prepare(self):
-        if self.args.mode == "chat" and self.args.audio_input == "self":
+        if self.args.task == "chat" and self.args.audio_input == "self":
             for question in self.items:
                 self.spoken[question] = read_aloud(self.args, question)
                 print(f"spoken turn ready: {question}", flush=True)
@@ -275,7 +238,7 @@ class Workload:
             index = self.index
             self.index += 1
         item = self.items[index % len(self.items)]
-        if self.args.mode == "chat":
+        if self.args.task == "chat":
             result = chat_request(self.args, item, index, self.spoken.get(item))
         else:
             result = speech_request(self.args, item, index)
@@ -379,7 +342,7 @@ def main(argv=None):
                 for r in results:
                     metric = dict(ttfa_s=r["ttfa"], gen_seconds=r["total"], audio_seconds=r["audio_seconds"],
                                   rtf_x=r["audio_seconds"] / r["total"] if r["total"] else 0.0,
-                                  concurrency=args.concurrency, task=args.mode)
+                                  concurrency=args.concurrency, task=args.task)
                     if r.get("ttft") is not None:
                         metric["ttft_s"] = r["ttft"]
                     observer.record_metric(**metric)
@@ -397,5 +360,33 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+# ---------------------------------------------------------------------------
+# Pass kind ``speech`` (benchserve.kinds)
+# ---------------------------------------------------------------------------
+
+
+def run_pass(bench_argv, spec, ctx):
+    from benchmate.benchserve import _options
+
+    return main([*bench_argv, *_options(spec.get("argv")), *_options(spec.get("speech"))])
+
+
+def prepare_passes(specs, ctx):
+    """Kokoro's English G2P model (spaCy en_core_web_sm), and Whisper for the round-trip WER passes."""
+    from benchmate.benchserve import _options
+    from benchmate.hugginface import download_hf_model
+
+    if "kokoro" in (ctx.model or "").lower():
+        # misaki (vllm-omni's [kokoro] extra) loads spaCy's en_core_web_sm, downloading it on first use: offline runs
+        import spacy.cli
+        import spacy.util
+
+        if not spacy.util.is_package("en_core_web_sm"):
+            spacy.cli.download("en_core_web_sm")
+        print("prepared spaCy en_core_web_sm (Kokoro G2P)")
+
+    for spec in specs:
+        args = arguments([*ctx.client_argv, *_options(spec.get("argv")), *_options(spec.get("speech"))])
+        if args.wer:
+            download_hf_model(args.asr_model)
+            print(f"prepared {args.asr_model}")

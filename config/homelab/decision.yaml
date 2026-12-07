@@ -7,7 +7,7 @@
 #
 #   homelab-decision-*   decision models: a state (text / JSON / chat) + typed questions written at request time
 #                        (choice among N options, yes/no "noul", score), a probability for every option, no text.
-#                        Served behind POST /v1/systemone (benchmarks/decision/engine_server.py: the model's own
+#                        Served behind POST /v1/systemone (benchmate.benchserve.systemone_server: the model's own
 #                        engine or runtime). Passes:
 #     di-quick           Decision Index 0.3 public suite (github.com/apolinario/decision-index, pinned), the
 #                        stratified 6,000-request sample, the kit's http engine, one request at a time: the index,
@@ -23,9 +23,9 @@
 # Each model is scored the way its card's number was measured: d3 / vela with their repos' own Decision Index
 # engine classes (d3 averages each choice over two option orders), kanana through system_one, THX-02 and
 # pplx-decider through their decide() packages. The suite is rebuilt locally (not redistributable) into
-# $MILABENCH_DECISION_INDEX (default $MILABENCH_DIR_DATA/decision-index): see benchmarks/decision/prepare.py.
+# $MILABENCH_DECISION_INDEX (default $MILABENCH_DIR_DATA/decision-index): see benchmate.benchserve.decision.prepare_passes.
 #
-# Venv: install_group homelab-decision (benchmarks/decision/requirements.in: transformers 5.17.0, as the cards).
+# Venv: install_group homelab-decision (requirements: decision, benchmarks/serving/requirements.decision.in: transformers 5.17.0, as the cards).
 #   milabench run --config homelab/decision.yaml [--select decision | decision-lm | zeroshot]
 # =============================================================================
 
@@ -34,9 +34,10 @@ include:
 
 _decision:
   inherits: _defaults
-  definition: ../../benchmarks/decision
+  definition: ../../benchmarks/serving
   group: decision
   install_group: homelab-decision
+  requirements: decision  # transformers 5.17.0, as the cards (benchmarks/serving/requirements.decision.in)
   enabled: false  # only leaf jobs enable
   num_machines: 1
   max_duration: 7200

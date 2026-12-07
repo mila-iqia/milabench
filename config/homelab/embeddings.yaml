@@ -2,7 +2,7 @@
 # Homelab — embeddings and reranking (retrieval / RAG)   [DRAFT, not in all.yaml]
 #
 # vLLM's pooling runner (vllm serve --runner pooling), milabench runs the server, the client is
-# benchmarks/retrieval (vllm bench serve with the pooling backends + a retrieval-quality pass). One server per
+# benchmarks/serving (vllm bench serve with the pooling backends, benchmate.benchserve.pooling + a retrieval-quality pass, benchserve.retrieval). One server per
 # model; every load point is its own result (<bench>.<pass>), with its power and memory.
 #
 #   homelab-embed-*    /v1/embeddings
@@ -40,7 +40,7 @@ include:
 
 _retrieval:
   inherits: _defaults
-  definition: ../../benchmarks/retrieval
+  definition: ../../benchmarks/serving
   group: serving
   install_group: homelab-serving
   enabled: false  # only leaf jobs enable

@@ -2364,7 +2364,7 @@ def tts_section(rows: list[dict], run_dir: str = "", out_dir: str | None = None)
 
 # --- image editing, upscaling, 3D: the gallery machinery ----------------------------------------------
 
-EDIT_DIR = os.path.join(SRC_ROOT, "benchmarks", "comfyui_edit")
+EDIT_DIR = os.path.join(SRC_ROOT, "benchmate", "benchmate", "benchserve", "data", "edits")
 
 
 def media_rows(run_dir: str, rows: list[dict], out_dir: str, case: str, limit: int) -> tuple[list[dict], list[str]]:
@@ -2403,7 +2403,7 @@ def edit_section(run_dir: str, rows: list[dict], out_dir: str | None) -> tuple[s
         return "", files
     inputs = {}
     for e in edits:
-        src = os.path.join(EDIT_DIR, "inputs", e.get("image", ""))
+        src = os.path.join(EDIT_DIR, e.get("image", ""))
         if os.path.exists(src) and e["image"] not in inputs:
             _, path = _publish_sample(src, out_dir, "edit-inputs")
             inputs[e["image"]] = path
@@ -2431,7 +2431,7 @@ def edit_section(run_dir: str, rows: list[dict], out_dir: str | None) -> tuple[s
              "<div class=wrap><table class=same-prompt>" + head + inrow + body + "</table></div>"
              "<div class=note>One row per model, fastest first; one column per edit (numbered as listed above; hover a "
              "header or an image for the instruction), the first row the input image. Every model gets the same input "
-             "images, instructions and seeds in the same order (benchmarks/comfyui_edit/edits.json), on ComfyUI or "
+             "images, instructions and seeds in the same order (benchmate/benchmate/benchserve/data/edits/edits.json), on ComfyUI or "
              "vLLM-Omni. Seconds per edit: one at a time, the run's mean, from the input image to the edited one. "
              "Energy and memory as for the text-to-image table.</div>" + license_footer(seen))
     return html_, files
