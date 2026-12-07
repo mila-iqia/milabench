@@ -1,10 +1,16 @@
+"""vLLM / ATOM / sglang serving benchmark: starts the inference server, then runs every client pass against it.
+
+The client (vLLM's serving benchmark, lm-eval passes, per-pass recording) is benchmate.benchserve.
+"""
+
+import os
 import sys
 
-import torchcompat.core as accelerator
 from benchmate.benchserve import (
     InferenceServer,
+    client_passes,
+    make_observer,
     run_benchmark_watched,
-    set_metric_sink,
     split_args,
 )
 from server_backends import (
@@ -15,21 +21,8 @@ from server_backends import (
 from atom_aiter_compat import ensure_atom_aiter_compat
 
 
-def prepare_voir():
-    from benchmate.observer import BenchObserver
-    from benchmate.monitor import bench_monitor
-    from benchmate.toggles import get_observation_count
-
-    observer = BenchObserver(
-        accelerator.Event,
-        earlystop=get_observation_count(120),
-        batch_size_fn=lambda x: len(x[0]),
-        raise_stop_program=False,
-        stdout=True,
-    )
-
-    set_metric_sink(observer.record_metric)
-    return observer, bench_monitor
+# milabench's zero-shot tasks for reasoning models (milabench_gsm8k, milabench_arc_challenge, milabench_gpqa_diamond)
+EVAL_TASKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eval_tasks")
 
 
 def main(argv):
@@ -42,11 +35,14 @@ def main(argv):
         server_argv, backend=backend, command=resolved_server_command()
     )
 
-    observer, bench_monitor = prepare_voir()
+    observer, bench_monitor = make_observer()
 
     with bench_monitor():
         with InferenceServer(command, name=f"{backend} server") as server:
-            run_benchmark_watched(server, bench_argv)
+            # every pass in this process, each recorded as its own bench (<bench>.<pass>)
+            run_benchmark_watched(
+                server, bench_argv, client_passes("all"), record=True, eval_tasks=EVAL_TASKS,
+            )
 
 
 if __name__ == "__main__":
