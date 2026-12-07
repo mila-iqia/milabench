@@ -271,6 +271,10 @@ pydantic = ">=2,<3"
 "2.11.0,129" = { version = "0.26.0+cu129", find-links = "https://github.com/vllm-project/vllm/releases/expanded_assets/v0.26.0" }
 "2.11.0,130" = { version = "0.26.0", find-links = "https://github.com/vllm-project/vllm/releases/expanded_assets/v0.26.0" }
 
+# vLLM 0.33.0 pins torch==2.14.0; PyPI ships it for x86_64 and aarch64 (DGX Spark: no torch 2.15 + cu132
+# vLLM wheel for aarch64). Install with --set torch=2.14.0 --set cuda=130 (scripts/homelab/run.sh on aarch64).
+"2.14.0,130" = { version = "0.33.0", extra-index-url = "https://pypi.org/simple" }
+
 # milabench wheel for pytorch.org torch 2.15 + cu132 (no official vLLM targets torch 2.15:
 # 0.32.0 pins 2.13; built with its torch pin stripped, same as torch2.15-rocm10.0)
 # flashinfer-jit-cache has no cu132 build: the cu130 one runs on CUDA 13.2 (minor version compatibility)
