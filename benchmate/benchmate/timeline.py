@@ -1212,6 +1212,8 @@ def timeline(
     config: TimelineConfig | None = None,
     persist: bool = True,
     description: str = "",
+    trim: bool = True,
+    concurrency: int | None = None,
 ):
     if config is None:
         config = TimelineConfig()
@@ -1223,8 +1225,41 @@ def timeline(
         jobs = [JobAdapter(convert(l)) for l in outputs]
         jobs.sort(key=lambda item: item.start)
         proc.save_normalized_data(jobs, description=description)
-    proc(outputs, persist=False)
+
+    # Place the N scored buckets between the end of the first wave and the last request
+    # launch. Spread over the whole run, the last buckets covered the drain, when the
+    # in-flight requests fall from the concurrency to 0 (vllm-moe-code-gpus on B200:
+    # 64 -> 4 in flight, 5100 -> 350 tok/s), and the score depended on how many of them
+    # the run had. Buckets outside the window come back with in_window=False.
+    window = None
+    if trim and outputs:
+        rows = [convert(l) for l in outputs]
+        conc = concurrency or max_in_flight(rows)
+        window = compute_launch_trim_window(rows, conc)
+    proc(outputs, persist=False, window=window)
+
+    # Only in-window buckets are pushed as `rate` (the score); the context buckets
+    # outside the window keep their value under another name for the timeline plots
+    for entry in proc.output:
+        if not entry.get("in_window", True) and "rate" in entry:
+            entry["context_rate"] = entry.pop("rate")
     return proc.output
+
+
+def max_in_flight(rows: list[dict]) -> int:
+    """Largest number of successful requests running at the same time."""
+    events = []
+    for r in rows:
+        if r.get("success"):
+            events.append((r["start_time"], 1))
+            events.append((r["start_time"] + (r.get("latency") or 0), -1))
+    # ends before starts at equal times, so back-to-back requests are not counted twice
+    events.sort(key=lambda e: (e[0], e[1]))
+    cur = best = 0
+    for _, d in events:
+        cur += d
+        best = max(best, cur)
+    return best
 
 
 def plot_timeline(jobs):

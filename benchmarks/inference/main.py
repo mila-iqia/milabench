@@ -62,6 +62,8 @@ class InferenceBenchmark:
     def __init__(self):
         self.raise_stop = False
         self.custom_step = False
+        # number of steps the TimedIterator records before it stops
+        self.earlystop = 65
 
     def get_batch_size(self, item):
         return len(item)
@@ -72,7 +74,7 @@ class InferenceBenchmark:
         
         observer = BenchObserver(
             accelerator.Event, 
-            earlystop=65,
+            earlystop=self.earlystop,
             batch_size_fn=self.get_batch_size,
             raise_stop_program=self.raise_stop,
             stdout=True,
@@ -248,11 +250,20 @@ class FluxBenchmark(InferenceBenchmark):
         self.dataset = None
         self.bs = 0
         self.raise_stop = False
-        self.custom_step = True
+        # One step per generated batch (the whole pipeline call: text encoding, every
+        # denoising step and the VAE decode). Stepping once per denoising step put the
+        # decode and text encoding of a whole batch into every 50th step (4.7s on B200,
+        # 7.6s on MI355X), and the 60-step window held 0 or 1 of them: a 20% swing.
+        self.custom_step = False
+        # 2 warmup batches + 10 measured (voir skip/stop in config/inference.yaml)
+        self.earlystop = 12
+        self.num_inference_steps = flux_default_generation_args["num_inference_steps"]
 
     def get_batch_size(self, item):
+        # Counted in image x denoising steps, so the rate keeps the unit (and about the scale)
+        # of the old per-denoising-step rate, with the decode now charged to it
         self.bs = len(item)
-        return self.bs
+        return self.bs * self.num_inference_steps
 
     def load_model(self, args, device):
         from diffusers import FluxPipeline
@@ -287,6 +298,7 @@ class FluxBenchmark(InferenceBenchmark):
         # pipe.enable_model_cpu_offload()
 
         kwargs = dict(args.kwargs) or flux_default_generation_args
+        self.num_inference_steps = int(kwargs.get("num_inference_steps", self.num_inference_steps))
         return pipe, kwargs
 
     def load_dataset(self, observer, args):
@@ -321,10 +333,6 @@ class FluxBenchmark(InferenceBenchmark):
         self.bs = len(batch)
         return batch
 
-    def on_step(self, pipe, step: int, timestep: int, kwargs):
-        self.dataset.acc_batch_size = self.bs
-        should_stop = self.dataset.step()
-        return {}
 
     def run(self, pipe, batch, kwargs):
         if isinstance(batch, str):
@@ -345,12 +353,7 @@ class FluxBenchmark(InferenceBenchmark):
         elif not isinstance(generator, list):
             call_kwargs["generator"] = [generator] * self.bs
 
-        return pipe(
-            batch,
-            callback_on_step_end_tensor_inputs=[],
-            callback_on_step_end=self.on_step,
-            **call_kwargs,
-        )
+        return pipe(batch, **call_kwargs)
 
 
 

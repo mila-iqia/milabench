@@ -303,6 +303,15 @@ def _main(args, resume_preempt=False):
         ipe = _dlen
     logger.info(f'iterations per epoch/dataest length: {ipe}/{_dlen}')
 
+    # FakeVideo has 1000 clips: 5 iterations per epoch on 8 GPUs at batch 24. Restarting the
+    # loader iterator every epoch stalled every 5th step for 3-4s while the workers refilled.
+    # Chain all the epochs into one iterator; the epoch length (ipe) above is unchanged.
+    if isinstance(unsupervised_loader, torch.utils.data.DataLoader):
+        from benchmate.samplers import repeat_loader
+        unsupervised_loader, unsupervised_sampler = repeat_loader(
+            unsupervised_loader, repeats=max(1, int(num_epochs))
+        )
+
     # Add observer here
     def get_batch_size(batch):
         # Tuple[[[Tensor]], [Tesnor], [Tensor]]

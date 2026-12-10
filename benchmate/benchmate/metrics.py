@@ -308,8 +308,13 @@ class TimedIterator:
         earlystop=earlystop_count(),
         raise_stop_program=False,
         batch_size_fn=None,
+        warmup=0,
     ):
         self.recored_laps = [LapEvent('first', time.time())]
+        # Steps timed and counted towards earlystop but not logged as rates: milabench scores
+        # every logged rate (voir's `skip` does not apply to them), so a benchmark that has
+        # not reached its steady state after a few steps needs to drop them here
+        self.warmup = warmup
         self.loader = loader  # original iterator
         self.events: list[TimedEvent] = []  # accumulated events to be pushed
 
@@ -469,7 +474,8 @@ class TimedIterator:
             
             if _flags.eager_sync:
                 rate, elapsed = self._make_rate(event)
-                self.log_rate(rate, time=time.time(), elapsed=elapsed, batch_id=event.batch_id)
+                if event.batch_id >= self.warmup:
+                    self.log_rate(rate, time=time.time(), elapsed=elapsed, batch_id=event.batch_id)
                 self.total_obs += 1
             else:
                 self.events.append(event)
@@ -535,6 +541,8 @@ class TimedIterator:
         for event in self.events:
             rate, elapsed = self._make_rate(event)
             self.last_time += elapsed
+            if event.batch_id < self.warmup:
+                continue
             self.log_rate(rate, time=self.last_time, elapsed=elapsed, batch_id=event.batch_id, schedule_time=event.cpu_timer)
 
         self.total_obs += len(self.events)
@@ -644,8 +652,8 @@ class ManualTimedIterator(TimedIterator):
                     loader.step()
 
     """
-    def __init__(self, loader, event_fn=default_event(), rank=int(os.getenv("RANK", 0)), push=file_push(), device=default_device(), earlystop=earlystop_count(), raise_stop_program=False, batch_size_fn=None):
-        super().__init__(loader, event_fn, rank, push, device, earlystop, raise_stop_program, batch_size_fn)
+    def __init__(self, loader, event_fn=default_event(), rank=int(os.getenv("RANK", 0)), push=file_push(), device=default_device(), earlystop=earlystop_count(), raise_stop_program=False, batch_size_fn=None, warmup=0):
+        super().__init__(loader, event_fn, rank, push, device, earlystop, raise_stop_program, batch_size_fn, warmup)
         self.acc_batch_size = 0
         self.should_stop = False
         self.accumulation_steps = 0
@@ -656,6 +664,8 @@ class ManualTimedIterator(TimedIterator):
             batch_override = self.acc_batch_size
 
         self.should_stop = super().step(batch_override)
+        # wrapped() of this class does not count steps; warmup relies on it
+        self.batch_id += 1
         self.acc_batch_size = 0
         self.accumulation_steps = 0
         return self.should_stop

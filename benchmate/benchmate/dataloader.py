@@ -470,7 +470,12 @@ def pytorch(folder, batch_size, num_workers, distributed=False, epochs=60, rank=
 
     kwargs = {"shuffle": True}
     if distributed:
-        kwargs["sampler"] = DistributedSampler(train, rank=rank, num_replicas=world_size)
+        # One iterator for all the epochs: restarting it at each epoch boundary stalls the
+        # first steps of the next epoch while the workers refill (see benchmate.samplers)
+        from benchmate.samplers import RepeatSampler
+        kwargs["sampler"] = RepeatSampler(
+            DistributedSampler(train, rank=rank, num_replicas=world_size), repeats=epochs
+        )
         kwargs["shuffle"] = False
 
     # Cycle full shuffled passes (no replacement within a pass) so we touch
@@ -570,7 +575,8 @@ def imagenet_dataloader(args, model, rank=0, world_size=1, uint8=False):
         return dali(folder, args.batch_size, args.num_workers, rank, world_size)
 
     return pytorch(folder, args.batch_size, args.num_workers,
-                   distributed=world_size > 1, rank=rank, world_size=world_size, uint8=uint8)
+                   distributed=world_size > 1, rank=rank, world_size=world_size, uint8=uint8,
+                   epochs=getattr(args, "epochs", 60) or 60)
 
 
 

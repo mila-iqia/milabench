@@ -347,7 +347,10 @@ brax:
     --batch-size: "auto_batch(1024)"
     --num-minibatches: 32
     --num-timesteps: 2000000
-    --num-evals: 200
+    # one logged rate per 4 PPO training steps (was 1, ~0.1s on B200, too short to be
+    # stable); --num-timesteps is then derived in main.py. 100 evals - 20 warmup = 80 rates
+    --num-evals: 100
+    --train-steps-per-eval: 4
 
 _diffusion:
   inherits: _defaults
@@ -753,7 +756,8 @@ pna:
     --model: 'PNA'
     --num-samples: 100000
     --batch-size: "auto_batch(4096)" 
-    --num-workers: "auto({n_worker}, 0)"
+    # 0 workers collated in the main process and made the steps alternate fast/slow
+    --num-workers: "auto({n_worker}, 4)"
     --root: "{milabench_data}"
 
 dimenet:

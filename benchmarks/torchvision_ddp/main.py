@@ -98,6 +98,11 @@ class Trainer:
             self._run_batch(source, targets)
 
     def train(self, max_epochs: int):
+        from benchmate.samplers import RepeatSampler
+        if isinstance(self.train_data.sampler, RepeatSampler):
+            # the sampler already chains all the epochs into one iterator
+            self._run_epoch(0)
+            return
         for epoch in range(max_epochs):
             self._run_epoch(epoch)
 

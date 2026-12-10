@@ -26,41 +26,47 @@ from torch.utils.data import DataLoader, Dataset
 from benchmate.observer import BenchObserver
 
 
+# The rate is nodes per second. The molecules grow as the policy learns, so the rate rises
+# for about the first 35 steps (+25% on B200, +66% on MI355X) before it levels off: without a
+# warmup the score depended on where the run stopped. 35 warmup steps, then 60 measured.
+WARMUP_STEPS = 35
+MEASURED_STEPS = 60
+
+
 class SEHFragTrainerMonkeyPatch(SEHFragTrainer):
     def __init__(self, data, *args, **kwargs):
         self.data = data
         super().__init__(*args, **kwargs)
-        self.batch_size_in_nodes = []
         self.dl = None
+        self._resolved = None
 
         def batch_size(x):
-            """Measures the batch size as the sum of all nodes in the batch."""
-            try:
-                val = self.batch_size_in_nodes.pop()
-                return val
-            except IndexError:
-                return 0
+            """Measures the batch size as the sum of all nodes in the batch.
+
+            Called by the TimedIterator right after it gets the batch, before the loop body
+            resolves it: resolve it here and hand that to _maybe_resolve_shared_buffer, so the
+            count belongs to this batch (it was the previous batch's, and 0 for the first one).
+            """
+            batch = SEHFragTrainer._maybe_resolve_shared_buffer(self, x, self.dl)
+            self._resolved = (x, batch)
+            # total node count of the batched graph (no per-graph indexing, no device sync)
+            return int(batch.x.shape[0])
 
         self.observer = BenchObserver(
             accelerator.Event,
-            earlystop=65,
+            earlystop=WARMUP_STEPS + MEASURED_STEPS,
+            warmup=WARMUP_STEPS,
             batch_size_fn=batch_size,
             raise_stop_program=False,
             stdout=False,
         )
 
-    def _maybe_resolve_shared_buffer(self, *args, **kwargs):
-        batch = super()._maybe_resolve_shared_buffer(*args, **kwargs)
-
-        # Accumulate the size of all graphs in the batch measured in nodes.
-        acc = 0
-        n = len(batch)
-        for i in range(n):
-            elem = batch[i]
-            acc += elem.x.shape[0]
-
-        self.batch_size_in_nodes.append(acc)
-        return batch
+    def _maybe_resolve_shared_buffer(self, batch, dl):
+        if self._resolved is not None and self._resolved[0] is batch:
+            resolved = self._resolved[1]
+            self._resolved = None
+            return resolved
+        return super()._maybe_resolve_shared_buffer(batch, dl)
 
     def step(self, loss: Tensor):
         original_output = super().step(loss)
