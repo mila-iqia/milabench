@@ -23,6 +23,7 @@ from gflownet.utils.misc import get_worker_device
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 
+from benchmate.metrics import StopProgram
 from benchmate.observer import BenchObserver
 
 
@@ -57,7 +58,9 @@ class SEHFragTrainerMonkeyPatch(SEHFragTrainer):
             earlystop=WARMUP_STEPS + MEASURED_STEPS,
             warmup=WARMUP_STEPS,
             batch_size_fn=batch_size,
-            raise_stop_program=False,
+            # stop the run when the observer has its measures: gflownet's run loop cycles the
+            # loader, and restarting the multi-worker loader after the early stop hangs
+            raise_stop_program=True,
             stdout=False,
         )
 
@@ -176,8 +179,13 @@ def main(
     # so grow it with the batch (with headroom) for the resized runs
     config.mp_buffer_size = max(32, 64 * int(batch_size) // 128 + 8) * 1024**2
     trial = SEHFragTrainerMonkeyPatch(data, config, print_config=False)
-    trial.run()
-    trial.terminate()
+    try:
+        trial.run()
+    except StopProgram:
+        pass
+    finally:
+        # stops the sampling workers: left running, they keep the process from exiting
+        trial.terminate()
 
 
 if __name__ == "__main__":
