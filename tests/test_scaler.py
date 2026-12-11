@@ -262,3 +262,39 @@ def test_sizer_options_environment_wins_consistently(tmp_path, monkeypatch):
     monkeypatch.delenv("MILABENCH_SIZER_CONFIG")
     with apply_system({"sizer.config": "pass.yaml"}):
         assert SizerOptions.instance().config == "pass.yaml"
+
+
+@pytest.mark.parametrize(
+    "arg,expected",
+    [
+        ("{milabench_data}/x", True),
+        ("--config={milabench_code}/configs/a.yaml", True),
+        ("{a.b}-{c[0]}-{d!r}-{e:>8}", True),
+        ("batch_size=auto_batch(8)", True),
+        ("{{literal}}", True),
+        ('MILABENCH_CONFIG={"run_name": "x", "argv": "{milabench_code}"}', False),
+        ("{}", False),
+        ("{'a': 1}", False),
+        ("{% if x %}", False),
+        ("unbalanced}", False),
+    ],
+)
+def test_looks_like_template(arg, expected):
+    from milabench.sizer import looks_like_template
+
+    assert looks_like_template(arg) is expected
+
+
+def test_resolve_argv_leaves_json_untouched(monkeypatch):
+    """MILABENCH_CONFIG is forwarded as an `env NAME=<json>` token: the resolver must pass it
+    through as is, without logging "Couldn't resolve" with the whole config."""
+    import milabench.sizer as sizer
+
+    logged = []
+    monkeypatch.setattr(sizer, "syslog", lambda *args, **kwargs: logged.append(args))
+
+    pack = _fake_pack("bench", "run", 0)
+    config = 'MILABENCH_CONFIG={"run_name": "run", "argv": "{milabench_data}/x"}'
+
+    assert sizer.resolve_argv(pack, [config]) == [config]
+    assert logged == []

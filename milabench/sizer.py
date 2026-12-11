@@ -2,6 +2,7 @@ from collections import defaultdict
 import contextvars
 import multiprocessing
 import os
+import re
 from copy import deepcopy
 import time
 from dataclasses import dataclass, field
@@ -1165,6 +1166,10 @@ def new_argument_resolver(pack):
         return ex
 
     def auto_eval(arg):
+        # Not a format template (inline JSON, jinja, ...): leave it untouched
+        # instead of failing in str.format and logging the whole value.
+        if not looks_like_template(str(arg)):
+            return arg
         try:
             newvalue: str = str(arg).format(**context)
 
@@ -1194,6 +1199,22 @@ def new_argument_resolver(pack):
             return arg
 
     return auto_eval
+
+
+# A str.format replacement field: {name}, {name.attr}, {name[key]}, with an
+# optional !conversion and :format_spec. Placeholders are always identifiers.
+_FORMAT_FIELD = re.compile(r"\{[A-Za-z_]\w*(?:\.\w+|\[[^\]]*\])*(?:![rsa])?(?::[^{}]*)?\}")
+
+
+def looks_like_template(arg: str) -> bool:
+    """True when every brace of *arg* belongs to a format field (or is an
+    escaped ``{{`` / ``}}``), i.e. when ``str.format`` is meant to run on it.
+
+    Values such as ``MILABENCH_CONFIG={"run_name": ...}`` (JSON) are not
+    templates: formatting them raises and would only produce noise.
+    """
+    stripped = _FORMAT_FIELD.sub("", arg.replace("{{", "").replace("}}", ""))
+    return "{" not in stripped and "}" not in stripped
 
 
 def resolve_placeholder(pack, value):
