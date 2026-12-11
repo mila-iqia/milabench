@@ -636,10 +636,18 @@ class BenchmarkStatusExtractor(EventProcessor):
         self.start_event = {}
 
     def file_end(self, filename):
+        # no start event: the benchmark was killed before it started
+        if not self.start_event:
+            self.push_result({"status": "interrupted"})
+            return
+
         key, tracking = self.start_event.popitem()
 
         if tracking.success():
             self.push_result({"status": "success"})
+        elif tracking.rc_code is None:
+            # no end event: the process never finished (preempted, node failure, job time limit)
+            self.push_result({"status": "interrupted"})
         else:
             self.push_result({"status": "failed"})
 
@@ -668,9 +676,12 @@ class BenchmarkStatusExtractor(EventProcessor):
 
 
 def fetch_benchmark_status(name):
-    with DataProcessor(LogExtractor, backend=Threading) as proc:
-            for i, item in enumerate(proc(name)):
-                return item["status"]
+    """Status of the benchmark log `name`: "success", "failed" (ended with an error) or
+    "interrupted" (killed before its end event: preempted, time limit, node failure)"""
+    with DataProcessor(BenchmarkStatusExtractor, backend=Threading) as proc:
+        for item in proc(name):
+            return item["status"]
+    return "interrupted"
 
 
 

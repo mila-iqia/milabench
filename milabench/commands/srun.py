@@ -107,6 +107,32 @@ class SrunExceptMain(SrunCommand):
             return self.exclude
         return _node_hostlist_token(_main_node(self.pack.config))
 
+class SlurmNodeRank(WrapperCommand):
+    """Give torchrun-style launchers their node rank from ``SLURM_NODEID``.
+
+    For launchers that do not go through ``benchrun`` (e.g. ``tune run``), which
+    otherwise default every worker to ``--node-rank=0`` and hang static
+    rendezvous. Workers run under ``srun -x main``, so the rank is
+    ``SLURM_NODEID + 1``; it is passed as ``PET_NODE_RANK`` (read by torchrun's
+    argparser). ``WorkingDir`` starts with ``env -``, which would drop it, so
+    it is also inserted right after the first ``-`` argument.
+    """
+
+    SCRIPT = (
+        'r=$((${SLURM_NODEID:-0} + 1)); export PET_NODE_RANK=$r; i=0\n'
+        'for a do\n'
+        '  [ $i = 0 ] && set --\n'
+        '  i=1\n'
+        '  set -- "$@" "$a"\n'
+        '  if [ "$a" = - ] && [ "$r" != "" ]; then set -- "$@" "PET_NODE_RANK=$r"; r=; fi\n'
+        'done\n'
+        'exec "$@"'
+    )
+
+    def __init__(self, executor: Command, **kwargs) -> None:
+        super().__init__(executor, "sh", "-c", self.SCRIPT, "sh", **kwargs)
+
+
 class ForeachSrun(ListCommand):
     """Run *executor* on the main node locally; dispatch the rest via srun.
 
@@ -179,3 +205,58 @@ class TorchrunSrun(ForeachSrun):
         main = deepcopy(self.executor)
         main.wrapper_argv = (*main.wrapper_argv, "--node-rank=0")
         return main
+
+
+class SlurmMachineRank(WrapperCommand):
+    """Give ``accelerate launch`` its machine rank from ``SLURM_NODEID``.
+
+    The workers all receive the same argv through one srun; the placeholder
+    ``--machine_rank=SLURM`` is replaced by ``SLURM_NODEID + 1`` (workers run
+    under ``srun -x main``, so their step-local ids are 0..N-2).
+    """
+
+    PLACEHOLDER = "SLURM"
+
+    SCRIPT = (
+        'r=$((${SLURM_NODEID:-0} + 1)); i=0\n'
+        'for a do\n'
+        '  [ $i = 0 ] && set --\n'
+        '  i=1\n'
+        '  [ "$a" = "--machine_rank=SLURM" ] && a="--machine_rank=$r"\n'
+        '  set -- "$@" "$a"\n'
+        'done\n'
+        'exec "$@"'
+    )
+
+    def __init__(self, executor: Command, **kwargs) -> None:
+        super().__init__(executor, "sh", "-c", self.SCRIPT, "sh", **kwargs)
+
+
+class AccelerateSrun(ForeachSrun):
+    """``accelerate launch`` on main locally (rank 0), on the workers via one srun.
+
+    Replaces :class:`AccelerateAllNodes` (one ssh per worker node): clusters that
+    refuse ssh between compute nodes (lynx) still allow ``srun --overlap``.
+    """
+
+    def __init__(self, executor: Command, **kwargs) -> None:
+        super().__init__(executor, **kwargs)
+        self.launch_options = kwargs
+
+    def single_node(self) -> Command:
+        from . import AccelerateAllNodes
+
+        return AccelerateAllNodes(self.executor, **self.launch_options).single_node()
+
+    def main_executor(self) -> Command:
+        from . import AccelerateLaunchCommand
+
+        return AccelerateLaunchCommand(self.executor, rank=0, **self.launch_options)
+
+    def worker_executor(self) -> Command:
+        from . import AccelerateLaunchCommand
+
+        worker = super().worker_executor()
+        return SlurmMachineRank(
+            AccelerateLaunchCommand(worker, rank=SlurmMachineRank.PLACEHOLDER, **self.launch_options)
+        )

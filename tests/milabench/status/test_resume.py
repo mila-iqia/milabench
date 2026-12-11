@@ -134,12 +134,11 @@ class TestFindMatchingRunfolder:
     def test_raises_on_multiple_matches(self, tmp_path):
         (tmp_path / "p600.o350.2026-01-01_10-00-00").mkdir()
         (tmp_path / "p600.o350.2026-01-02_10-00-00").mkdir()
-        with pytest.raises(RuntimeError, match="Cannot reusme"):
+        with pytest.raises(RuntimeError, match="Cannot resume"):
             find_matching_runfolder(str(tmp_path), "p600.o350.{time}")
 
-    def test_raises_on_no_match(self, tmp_path):
-        with pytest.raises(IndexError):
-            find_matching_runfolder(str(tmp_path), "nonexistent.{time}")
+    def test_none_on_no_match(self, tmp_path):
+        assert find_matching_runfolder(str(tmp_path), "nonexistent.{time}") is None
 
     def test_multiple_placeholders(self, tmp_path):
         (tmp_path / "proj.run.data").mkdir()
@@ -382,3 +381,108 @@ class TestResumeAsBenchSelector:
             packs = {"bench1": pack1, "bench2": pack2}
             result = resume_as_bench_selector(packs, str(tmp_path), "myrun")
         assert result == {"bench2": pack2}
+
+
+# ---------------------------------------------------------------------------
+# Real logs: what a finished, failed and preempted benchmark leave behind
+# ---------------------------------------------------------------------------
+
+import json
+
+from milabench.report.read import fetch_benchmark_status
+from milabench.status.resume import set_aside_logs
+
+
+def _log(path, *events):
+    with open(path, "w") as fp:
+        for event in events:
+            fp.write(json.dumps({**event, "pipe": "data"}) + "\n")
+
+
+START = {"event": "start", "data": {"time": 100.0}}
+RATE = {"event": "data", "data": {"rate": 10.0, "units": "items/s", "time": 150.0}}
+
+
+def _end(rc):
+    return {"event": "end", "data": {"time": 200.0, "return_code": rc}}
+
+
+class TestStatusOfRealLogs:
+    def test_success(self, tmp_path):
+        _log(tmp_path / "b.D0.data", START, RATE, _end(0))
+        assert fetch_benchmark_status(str(tmp_path / "b.D0.data")) == "success"
+
+    def test_failed(self, tmp_path):
+        _log(tmp_path / "b.D0.data", START, _end(1))
+        assert fetch_benchmark_status(str(tmp_path / "b.D0.data")) == "failed"
+
+    def test_early_stop_is_success(self, tmp_path):
+        _log(tmp_path / "b.D0.data", START, RATE, {"event": "stop", "data": {}}, _end(-15))
+        assert fetch_benchmark_status(str(tmp_path / "b.D0.data")) == "success"
+
+    def test_preempted_no_end(self, tmp_path):
+        _log(tmp_path / "b.D0.data", START, RATE)
+        assert fetch_benchmark_status(str(tmp_path / "b.D0.data")) == "interrupted"
+
+    def test_killed_before_start(self, tmp_path):
+        _log(tmp_path / "b.D0.data", {"event": "config", "data": {}})
+        assert fetch_benchmark_status(str(tmp_path / "b.D0.data")) == "interrupted"
+
+    def test_empty_file(self, tmp_path):
+        (tmp_path / "b.D0.data").write_text("")
+        assert fetch_benchmark_status(str(tmp_path / "b.D0.data")) == "interrupted"
+
+
+class TestResumeOfRealLogs:
+    def test_failed_kept_unless_retry(self, tmp_path):
+        _log(tmp_path / "b.D0.data", START, _end(1))
+        assert is_run_complete(str(tmp_path), ["b.D0.data"], retry_failed=False) is True
+        assert is_run_complete(str(tmp_path), ["b.D0.data"], retry_failed=True) is False
+
+    def test_interrupted_reruns(self, tmp_path):
+        _log(tmp_path / "b.D0.data", START, RATE)
+        missing = []
+        assert is_run_complete(str(tmp_path), ["b.D0.data"], missing, retry_failed=False) is False
+        assert missing == ["b.D0.data"]
+
+    @patch("milabench.status.resume.is_system_capable", return_value=True)
+    @patch("milabench.multi.make_execution_plan")
+    def test_selector_reruns_interrupted_and_sets_logs_aside(self, mock_plan_fn, mock_capable, tmp_path):
+        run = tmp_path / "myrun"
+        run.mkdir()
+        _log(run / "done.D0.data", START, RATE, _end(0))
+        _log(run / "failed.D0.data", START, _end(1))
+        # multi-GPU bench preempted: D0 finished, D1 did not
+        _log(run / "cut.D0.data", START, RATE, _end(0))
+        _log(run / "cut.D1.data", START, RATE)
+        (run / "cut.D1.stderr").write_text("partial")
+
+        plans = {
+            "done": _make_plan(["done.D0.data"]),
+            "failed": _make_plan(["failed.D0.data"]),
+            "cut": _make_plan(["cut.D0.data", "cut.D1.data"]),
+            "new": _make_plan(["new.D0.data"]),
+        }
+        mock_plan_fn.side_effect = lambda pack, *a: plans[pack.config["name"]]
+        packs = {name: _make_pack(name) for name in plans}
+
+        result = resume_as_bench_selector(packs, str(tmp_path), "myrun", retry_failed=False)
+
+        assert sorted(result) == ["cut", "new"]
+        files = sorted(p.name for p in run.iterdir())
+        # the whole plan of "cut" runs again: all its logs set aside, the others untouched
+        assert files == [
+            "cut.D0.data.interrupted.1",
+            "cut.D1.data.interrupted.1",
+            "cut.D1.stderr.interrupted.1",
+            "done.D0.data",
+            "failed.D0.data",
+        ]
+
+    def test_set_aside_twice_numbers_attempts(self, tmp_path):
+        (tmp_path / "b.D0.data").write_text("1")
+        set_aside_logs(str(tmp_path), ["b.D0.data"])
+        (tmp_path / "b.D0.data").write_text("2")
+        set_aside_logs(str(tmp_path), ["b.D0.data"])
+        assert (tmp_path / "b.D0.data.interrupted.1").read_text() == "1"
+        assert (tmp_path / "b.D0.data.interrupted.2").read_text() == "2"

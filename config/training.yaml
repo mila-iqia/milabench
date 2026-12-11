@@ -8,6 +8,9 @@ _torchvision:
   install_group: torch
   plan:
     method: per_gpu
+  voir:
+    options:
+      skip: 10
   argv:
     --precision: 'tf32-fp16'
     --lr: 0.01
@@ -109,8 +112,7 @@ _accelerate_opt:
 resnet50:
   voir:
     options:
-      stop: 60
-      gpu_poll: 0.1
+      stop: 80
     
   inherits: _torchvision
   tags:
@@ -124,6 +126,8 @@ resnet50:
     --model: resnet50
     --batch-size: "auto_batch(256)"
     --num-workers: "auto({n_worker}, 8)"
+    # pytorch_gpu_decode (nvjpeg decode + augmentation on the GPU) is faster at bs 256 (~4450 vs
+    # ~3080 img/s/GPU true throughput) but runs out of memory at the resized batch size (4296)
     --loader: pytorch
     --optim: channel_last
   
@@ -156,12 +160,11 @@ resnet152-ddp-gpus:
     - convnet
     - resnet
     - multigpu
-  
+
   voir:
     options:
-      stop: 60
-      gpu_poll: 0.1
-
+      stop: 200
+  
   argv:
     --model: resnet152
     --batch-size: "auto_batch(256)"
@@ -179,9 +182,12 @@ _convnext_large-base:
   argv:
     --model: convnext_large
     --batch-size: "auto_batch(128)"
+    # NHWC: the Permute around every block's LayerNorm + Linear becomes free (no copies)
+    --optim: [channel_last, compile]
   voir:
     options:
-      stop: 30
+      stop: 60
+      skip: 10
 
 convnext_large-fp32:
   inherits: _convnext_large-base
@@ -195,6 +201,9 @@ convnext_large-fp16:
 
 convnext_large-tf32:
   inherits: _convnext_large-base
+  voir:
+    options:
+      skip: 25
   argv:
     --precision: 'tf32'
 
@@ -215,6 +224,7 @@ regnet_y_128gf:
   argv:
     --model: regnet_y_128gf
     --batch-size: "auto_batch(64)"
+    --optim: [channel_last, compile]
 
 _bert-base:
   inherits: _hf
@@ -229,9 +239,11 @@ _bert-base:
   argv:
     --model: "Bert"
     --batch-size: "auto_batch(32)"
+    --compile: true
   voir:
     options:
-      stop: 30
+      stop: 60
+      skip: 20
 
 bert-fp32:
   inherits: _bert-base
@@ -245,6 +257,9 @@ bert-fp16:
 
 bert-tf32:
   inherits: _bert-base
+  voir:
+    options:
+      skip: 25
   argv:
     --precision: 'tf32'
 
@@ -265,6 +280,7 @@ t5:
   argv:
     --model: "T5"
     --batch-size: "auto_batch(16)"
+    --compile: true
 
 reformer:
   inherits: _hf
@@ -278,9 +294,13 @@ reformer:
   argv:
     --model: "Reformer"
     --batch-size: "auto_batch(32)"
+    --compile: true
 
 whisper:
   inherits: _hf
+  voir:
+    options:
+      stop: 120
   tags:
     - audio
     - huggingface
@@ -289,6 +309,7 @@ whisper:
   argv:
     --model: "Whisper"
     --batch-size: "auto_batch(64)"
+    --compile: true
 
 focalnet:
   inherits: _timm
@@ -306,6 +327,10 @@ brax:
   # batch-size sets PPO minibatch width; main.py derives num_envs from
   # batch_size * num_minibatches so scaling sweeps change parallel rollouts.
   inherits: _defaults
+  voir:
+    options:
+      skip: 30
+      stop: 800
   tags:
     - rl
     - jax
@@ -321,6 +346,11 @@ brax:
     --episode-length: 20
     --batch-size: "auto_batch(1024)"
     --num-minibatches: 32
+    --num-timesteps: 2000000
+    # one logged rate per 4 PPO training steps (was 1, ~0.1s on B200, too short to be
+    # stable); --num-timesteps is then derived in main.py. 100 evals - 20 warmup = 80 rates
+    --num-evals: 100
+    --train-steps-per-eval: 4
 
 _diffusion:
   inherits: _defaults
@@ -372,6 +402,10 @@ _lightning:
   install_group: torch
   tags:
     - lightning
+  voir:
+    options:
+      stop: 100
+      skip: 10
   argv:
     --epochs: 10
     --num-workers: "auto({n_worker}, 8)"
@@ -420,13 +454,16 @@ dinov2-giant-single:
     method: per_gpu
   tags:
     - monogpu
+  voir:
+    options:
+      skip: 15
   argv:
     - --config-file 
     - "{benchmark_folder}/src/dinov2/configs/train/vitg14.yaml"
     # THOSE NEED TO BE LAST
     - train.dataset_path=ImageNet:split=TRAIN:root={milabench_data}/FakeImageNet:extra={milabench_data}/FakeImageNet
     - train.batch_size_per_gpu=auto_batch(32)
-    - train.saveckp_freq=100
+    - train.saveckp_freq=999999
     - train.num_workers=10
 
 dinov2-giant-gpus:
@@ -442,7 +479,7 @@ dinov2-giant-gpus:
     # THOSE NEED TO BE LAST
     - train.dataset_path=ImageNet:split=TRAIN:root={milabench_data}/FakeImageNet:extra={milabench_data}/FakeImageNet
     - train.batch_size_per_gpu=auto_batch(32)
-    - train.saveckp_freq=100
+    - train.saveckp_freq=999999
     - train.num_workers=10
 
 dinov2-giant-nodes:
@@ -459,7 +496,7 @@ dinov2-giant-nodes:
     # THOSE NEED TO BE LAST
     - train.dataset_path=ImageNet:split=TRAIN:root={milabench_data}/FakeImageNet:extra={milabench_data}/FakeImageNet
     - train.batch_size_per_gpu=auto_batch(12)
-    - train.saveckp_freq=100
+    - train.saveckp_freq=999999
     - train.num_workers=10
 
   num_machines: 2
@@ -504,6 +541,8 @@ llm-lora-single:
     batch_size=auto_batch(8): true
     gradient_accumulation_steps=8: true
     device={device_name}: true
+    # torchtune: compile the decoder layers + chunked loss (faster, less memory)
+    compile=True: true
 
 
 llm-lora-ddp-gpus:
@@ -531,6 +570,8 @@ llm-lora-ddp-gpus:
     batch_size=auto_batch(8): true
     gradient_accumulation_steps=8: true
     device={device_name}: true
+    # torchtune: compile the decoder layers + chunked loss (faster, less memory)
+    compile=True: true
 
 
 
@@ -591,6 +632,8 @@ llm-lora-mp-gpus:
     batch_size=auto_batch(8): true
     gradient_accumulation_steps=1: true
     device={device_name}: true
+    # torchtune compile: -6% at the std batch (noisy) but +17% at the resized batch
+    compile=True: true
   
 llm-full-mp-gpus:
   voir:
@@ -624,6 +667,9 @@ llm-full-mp-gpus:
     batch_size=auto_batch(2): true
     gradient_accumulation_steps=1: true
     device={device_name}: true
+    # no compile=True: under FSDP it was slower (std -6% lora, -23% full) and very noisy
+    # fused AdamW: one kernel per parameter group instead of a foreach chain
+    optimizer.fused=True: true
   
 llm-full-mp-nodes:
   url: https://huggingface.co/meta-llama/Llama-3.1-70B
@@ -666,6 +712,9 @@ _purejaxrl:
   definition: ../benchmarks/purejaxrl
   plan:
     method: per_gpu
+  voir:
+    options:
+      stop: 120
 
 dqn:
   inherits: _purejaxrl
@@ -676,7 +725,8 @@ dqn:
     --buffer_batch_size: "auto_batch(4096)"
     --env_name: SpaceInvaders-MinAtar
     --training_interval: 10
-    --total_timesteps: 2000000
+    --learning_starts: 5000
+    --total_timesteps: 20000000
 
 ppo:
   inherits: _purejaxrl
@@ -706,16 +756,23 @@ pna:
     --model: 'PNA'
     --num-samples: 100000
     --batch-size: "auto_batch(4096)" 
-    --num-workers: "auto({n_worker}, 0)"
+    # 0 workers collated in the main process and made the steps alternate fast/slow
+    --num-workers: "auto({n_worker}, 4)"
     --root: "{milabench_data}"
 
 dimenet:
   inherits: _geo_gnn
+  voir:
+    options:
+      stop: 1200
+      skip: 15
   argv:
     --model: 'DimeNet'
     --num-samples: 100000
     --use3d: True
     --batch-size: "auto_batch(16)"
+    --epochs: 80
+    # (4 workers: -25%, shipping the small PyG batches between processes costs more than collating)
     --num-workers: "auto({n_worker}, 0)"
     --root: "{milabench_data}"
 
@@ -746,6 +803,10 @@ _llava:
     method: per_gpu
   tags:
     - llm
+  voir:
+    options:
+      stop: 60
+      skip: 10
   argv:
     --batch_size: "auto_batch(1)"
     --num_workers: "auto({n_worker}, 4)"
@@ -797,7 +858,7 @@ _rlhf:
     --logging_strategy: "no"
     --log_level: "critical"
     --dtype: bfloat16
-    --dataset-name: "trl-internal-testing/descriptiveness-sentiment-trl-style"
+    --dataset-name: "Milabench/descriptiveness-sentiment-trl-style"
     --dataset_train_split: "descriptiveness"
   
 rlhf-single:
@@ -821,6 +882,10 @@ _vjepa:
   definition: ../benchmarks/vjepa
   tags:
     - video
+  voir:
+    options:
+      stop: 80
+      skip: 10
   argv:
     --batch_size: "auto_batch(24)"
     --num_workers: "auto({n_worker}, 12)"
@@ -880,6 +945,12 @@ torchatari:
     --num-minibatches: "auto_batch(16)"
     --update-epochs: 4
     --num-steps: 128
-    --num-envs: auto({cpu_per_gpu}, 128)
-    --total-timesteps: 1000000
+    # Bound by the per-step overhead of the rollout, not by the GPU (B200, lynx, 2026-11-30, per GPU
+    # vs 8338 steps/s at 128 envs): --fast-rollout (no GPU sync per env) 1.51x, 512 envs 1.29x, both 2.24x.
+    # envpool's own thread count is best (14 or 28 threads per instance were slower).
+    --num-envs: 512
+    --fast-rollout: true
+    # an iteration is num-envs x num-steps = 65536 steps: the 25 iterations the early stop measures
+    # (5 skipped + 20 logged) need 1.6M
+    --total-timesteps: 4000000
     --env-id: Breakout-v5

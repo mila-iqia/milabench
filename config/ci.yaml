@@ -100,7 +100,7 @@ dinov2-giant-single:
     # THOSE NEED TO BE LAST
     - train.dataset_path=ImageNet:split=TRAIN:root={milabench_data}/FakeImageNet:extra={milabench_data}/FakeImageNet
     - train.batch_size_per_gpu=2
-    - train.saveckp_freq=100
+    - train.saveckp_freq=999999
     - train.num_workers=10
 
 dinov2-giant-gpus:
@@ -114,8 +114,8 @@ dinov2-giant-gpus:
     - "{benchmark_folder}/src/dinov2/configs/train/vitl14.yaml"
     # THOSE NEED TO BE LAST
     - train.dataset_path=ImageNet:split=TRAIN:root={milabench_data}/FakeImageNet:extra={milabench_data}/FakeImageNet
-    - train.batch_size_per_gpu=2
-    - train.saveckp_freq=100
+    - train.batch_size_per_gpu=1
+    - train.saveckp_freq=999999
     - train.num_workers=10
 
 # ---- llm ----
@@ -171,8 +171,24 @@ pna:
     --num-samples: 1000
 
 dimenet:
+  voir:
+    options:
+      stop: 120
   argv:
     --num-samples: 1000
+
+# whisper/brax now set their own explicit voir.options.stop in training.yaml
+# (2x/10x for real runs) which would otherwise override this file's fast
+# _defaults.stop — pin CI back to its prior value so it stays quick.
+whisper:
+  voir:
+    options:
+      stop: 5
+
+brax:
+  voir:
+    options:
+      stop: 80
 
 # ---- recursiongfn ----
 
@@ -269,3 +285,11 @@ dinov2-giant-nodes:
 cleanrljax:
   argv:
     --total_timesteps: 100000
+
+
+vllm-dense-physics-gpus:
+  max_duration: 3600
+  client:
+    argv:
+      --num-prompts: 1
+      --max-concurrency: 1

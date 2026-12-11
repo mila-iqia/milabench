@@ -1,0 +1,62 @@
+multirun:
+  runs:
+    # Edge of OOM: the largest batch size that runs, starting from the measurements of
+    # config/sizing.yaml (sizer.config).
+    #
+    # Every pass sizes the batch for the whole GPU (capacity All) from the measurements so far and
+    # records the result in the same file: a run that completes is a new measurement (the next
+    # pass fits a larger batch), a run out of memory is an OOM marker (the next pass bisects
+    # between the largest batch that completed and that one). Each pass halves the gap, so 7 of
+    # them get within a multiple of 8 of the edge from a fit that is up to ~2^7 batches off.
+    #
+    # Written out 7 times, not with a YAML anchor: the expansion modifies the matrix.
+    # The names differ (edge1 .. edge7): the multirun cache skips a pass whose name ran already.
+    - name: "edge1_{sizer.capacity}.{time}"
+      matrix:
+        sizer.auto: 1
+        sizer.multiple: [8]
+        sizer.capacity: [All]
+        sizer.save: ["scaling_profile.yaml"]
+        sizer.config: ["scaling_profile.yaml"]
+    - name: "edge2_{sizer.capacity}.{time}"
+      matrix:
+        sizer.auto: 1
+        sizer.multiple: [8]
+        sizer.capacity: [All]
+        sizer.save: ["scaling_profile.yaml"]
+        sizer.config: ["scaling_profile.yaml"]
+    - name: "edge3_{sizer.capacity}.{time}"
+      matrix:
+        sizer.auto: 1
+        sizer.multiple: [8]
+        sizer.capacity: [All]
+        sizer.save: ["scaling_profile.yaml"]
+        sizer.config: ["scaling_profile.yaml"]
+    - name: "edge4_{sizer.capacity}.{time}"
+      matrix:
+        sizer.auto: 1
+        sizer.multiple: [8]
+        sizer.capacity: [All]
+        sizer.save: ["scaling_profile.yaml"]
+        sizer.config: ["scaling_profile.yaml"]
+    - name: "edge5_{sizer.capacity}.{time}"
+      matrix:
+        sizer.auto: 1
+        sizer.multiple: [8]
+        sizer.capacity: [All]
+        sizer.save: ["scaling_profile.yaml"]
+        sizer.config: ["scaling_profile.yaml"]
+    - name: "edge6_{sizer.capacity}.{time}"
+      matrix:
+        sizer.auto: 1
+        sizer.multiple: [8]
+        sizer.capacity: [All]
+        sizer.save: ["scaling_profile.yaml"]
+        sizer.config: ["scaling_profile.yaml"]
+    - name: "edge7_{sizer.capacity}.{time}"
+      matrix:
+        sizer.auto: 1
+        sizer.multiple: [8]
+        sizer.capacity: [All]
+        sizer.save: ["scaling_profile.yaml"]
+        sizer.config: ["scaling_profile.yaml"]

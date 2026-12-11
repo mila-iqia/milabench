@@ -11,6 +11,7 @@ from torch_geometric.datasets import QM9
 from torch_geometric.loader import DataLoader
 from torch_geometric.nn import global_max_pool
 
+from benchmate.dataset import RepeatDataset
 from benchmate.observer import BenchObserver
 
 
@@ -72,12 +73,16 @@ def parser():
     return parser
 
 
-def train_degree(train_dataset):
+def train_degree(train_dataset, max_samples=2000):
     from torch_geometric.utils import degree
+
+    # Degree stats only need a subset; scanning the full set blocks GPU for minutes.
+    n = min(len(train_dataset), max_samples)
 
     # Compute the maximum in-degree in the training data.
     max_degree = -1
-    for data in train_dataset:
+    for i in range(n):
+        data = train_dataset[i]
         try:
             if data is None or data.edge_index is None:
                 continue
@@ -94,7 +99,8 @@ def train_degree(train_dataset):
 
     # Compute the in-degree histogram tensor
     deg = torch.zeros(max_degree + 1, dtype=torch.long)
-    for data in train_dataset:
+    for i in range(n):
+        data = train_dataset[i]
         try:
             if data is None or data.edge_index is None:
                 continue
@@ -124,10 +130,19 @@ def main():
 
     observer = BenchObserver(batch_size_fn=batch_size)
 
-    train_dataset = PCQM4Mv2Subset(args.num_samples, args.root)
-    degree = train_degree(train_dataset)
+    base_dataset = PCQM4Mv2Subset(args.num_samples, args.root)
+    if len(base_dataset) < args.num_samples * 0.5:
+        print(
+            f"WARNING: requested --num-samples={args.num_samples} but the prepared "
+            f"dataset at {args.root} only has {len(base_dataset)} usable entries — "
+            "training will run through far fewer real batches than expected "
+            "(RepeatDataset just cycles the same small set). Delete the 'processed' "
+            "folder there to force a rebuild at the requested size."
+        )
+    train_dataset = RepeatDataset(base_dataset)
+    degree = train_degree(base_dataset)
 
-    sample = next(iter(train_dataset))
+    sample = next(iter(base_dataset))
 
     info = models[args.model](
         args,
@@ -136,18 +151,22 @@ def main():
     )
 
     TRAIN_mean, TRAIN_std = (
-        mean(train_dataset).item(),
-        std(train_dataset).item(),
+        mean(base_dataset).item(),
+        std(base_dataset).item(),
     )
 
-    DataLoaderClass = DataLoader
     dataloader_kwargs = {}
+    if args.num_workers > 0:
+        # Collating 4096 graphs takes longer than a PNA step: with no workers it ran in the
+        # main process and the steps alternated fast/slow on every platform
+        dataloader_kwargs["persistent_workers"] = True
 
-    train_loader = DataLoaderClass(
+    train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
+        pin_memory=True,
         **dataloader_kwargs,
     )
 
@@ -159,7 +178,8 @@ def main():
     # set up optimizer
     # different learning rate for different part of GNN
     model_param_group = [{"params": model.parameters(), "lr": args.lr}]
-    optimizer = optim.Adam(model_param_group, lr=args.lr, weight_decay=0)
+    # fused: one kernel for the whole update (the steps are tiny, launch bound)
+    optimizer = optim.Adam(model_param_group, lr=args.lr, weight_decay=0, fused=torch.cuda.is_available())
 
     lr_scheduler = None
     lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs)
@@ -170,7 +190,9 @@ def main():
     model.train()  # No eval ever.
     for epoch in range(1, args.epochs + 1):
         for step, batch in enumerate(loader):
-            batch = batch.to(device)
+            # graph count read on the CPU copy: int() of a device tensor syncs every step
+            bs = batch_size(batch)
+            batch = batch.to(device, non_blocking=True)
 
             if args.use3d:
                 molecule_repr = model(z=batch.z, pos=batch.pos, batch=batch.batch)
@@ -179,7 +201,7 @@ def main():
                     x=batch.x.type(torch.float),
                     batch=batch.batch,
                     edge_index=batch.edge_index,
-                    batch_size=batch_size(batch),
+                    batch_size=bs,
                 )
                 molecule_repr = global_max_pool(molecule_repr, batch.batch)
 
@@ -192,7 +214,7 @@ def main():
 
             loss = criterion(pred, y)
 
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
 

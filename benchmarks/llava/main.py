@@ -9,7 +9,9 @@ from torch.utils.data import DataLoader
 from transformers import AutoProcessor, LlavaForConditionalGeneration
 
 import argklass
+from benchmate.dataset import RepeatDataset
 from benchmate.observer import BenchObserver
+from benchmate.toggles import get_observation_count
 import torchcompat.core as compat
 
 
@@ -34,6 +36,26 @@ def llava_collate(batch):
             images.append(sample_images)
         texts.append(item["texts"])
     return {"images": images, "texts": texts}
+
+
+class LlavaProcessCollate:
+    """llava_collate + the processor (image resize/normalize, tokenization), run in the workers
+    instead of on the training loop's critical path"""
+
+    def __init__(self, processor):
+        self.processor = processor
+
+    def __call__(self, batch):
+        batch = llava_collate(batch)
+        prompts = [apply_chat_template(texts) for texts in batch["texts"]]
+        inputs = self.processor(
+            text=prompts, images=batch["images"], return_tensors="pt", padding=True
+        )
+        labels = inputs["input_ids"].clone()
+        labels[labels == self.processor.tokenizer.pad_token_id] = -100
+        inputs["labels"] = labels
+        inputs["n_images"] = len(batch["images"])
+        return dict(inputs)
 
 
 @dataclass
@@ -72,46 +94,42 @@ def main():
     )
 
     # Load dataset and create DataLoader
-    dataset = load_dataset("HuggingFaceM4/the_cauldron", "aokvqa")["train"]
+    dataset = RepeatDataset(load_dataset("HuggingFaceM4/the_cauldron", "aokvqa")["train"])
     dataloader = DataLoader(
-        dataset, 
-        batch_size=args.batch_size, 
-        shuffle=True, 
-        collate_fn=llava_collate,
-        num_workers=args.num_workers
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        collate_fn=LlavaProcessCollate(processor),
+        num_workers=args.num_workers,
+        persistent_workers=args.num_workers > 0,
+        pin_memory=True,
     )
 
     def batch_size_fn(batch):
-        return len(batch["images"])
+        return batch["n_images"]
 
     observer = BenchObserver(
-        batch_size_fn=batch_size_fn, earlystop=70, raise_stop_program=True,
+        batch_size_fn=batch_size_fn,
+        earlystop=get_observation_count(70),
+        raise_stop_program=True,
         stdout=True,
     )
-    optimizer = observer.optimizer(torch.optim.AdamW(model.parameters(), lr=5e-5))
+    # fused: one kernel for the whole update of the 7B parameters (foreach: a chain per group)
+    optimizer = observer.optimizer(torch.optim.AdamW(model.parameters(), lr=5e-5, fused=compat.device_type == "cuda"))
     model, optimizer, dataloader = accelerator.prepare(model, optimizer, dataloader)
 
     # model = torch.compile(model,backend="hpu_backend")
 
     for epoch in range(args.epochs):
         for i, batch in enumerate(observer.iterate(dataloader)):
-            images = batch["images"]
-            prompts = [apply_chat_template(texts) for texts in batch["texts"]]
-
-            inputs = processor(
-                text=prompts, images=images, return_tensors="pt", padding=True
-            )
-
-            labels = inputs["input_ids"].clone()
-            labels[labels == processor.tokenizer.pad_token_id] = -100
-            inputs["labels"] = labels
-
+            batch.pop("n_images")
             inputs = {
                 k: v.to(
                     accelerator.device,
                     dtype=torch.float32 if v.dtype == torch.float16 else v.dtype,
+                    non_blocking=True,
                 )
-                for k, v in inputs.items()
+                for k, v in batch.items()
             }
 
             outputs = model(**inputs)

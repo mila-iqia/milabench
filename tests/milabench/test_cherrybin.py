@@ -14,6 +14,7 @@ if _CHERRYBIN_ROOT.is_dir():
 from milabench.cli.cherrybin.util import (
     hardlink_tree,
     isolate_pack_dirs,
+    is_full_archive_checkout,
     materialize_checkout,
     mirror_isolated_to_standard,
     pack_roots,
@@ -176,7 +177,9 @@ def test_prepare_execute_checkouts_shared_db(tmp_path, monkeypatch):
         lambda *a, **k: SimpleNamespace(packs={"vllm": dest_pack}),
     )
 
-    args = SimpleNamespace(shared=str(db), cache="", base=str(tmp_path / "node"))
+    args = SimpleNamespace(
+        shared=str(db), cache="", base=str(tmp_path / "node"), no_stream=False
+    )
     assert Prepare.execute(args) == 0
     assert (out_data / "hub" / "llama.bin").read_text() == "llama"
     assert (out_data / "vllm" / "hub" / "llama.bin").exists()
@@ -327,40 +330,288 @@ def test_update_skips_generated_dataset(tmp_path, monkeypatch):
     assert not db.exists()
 
 
-def test_prepare_runs_generate_for_generated_dataset(tmp_path, monkeypatch):
+def test_prepare_spawns_subprocess_for_generated_dataset(tmp_path, monkeypatch):
+    """Generated-dataset benches must run as a real subprocess, not in-process.
+
+    Regression test: running them on a background thread (an earlier design)
+    let benchmate.warden's pipe_warden() -- which snapshots this whole
+    process's /proc/<pid>/fd/ before/after a bench's prepare script and
+    closes anything "new" -- close file descriptors opened by *other*
+    threads, including cherrybin's own archive file mid-checkout. A separate
+    OS process has its own fd table, so pipe_warden there can never reach
+    cherrybin's fds.
+    """
     from milabench.cli.cherrybin.prepare import Prepare
 
-    data = tmp_path / "data"
-    cache = tmp_path / "cache"
-    pack = DummyPack("resnet50", data, cache, generated=True)
-    prepared = []
+    pack = DummyPack("resnet50", tmp_path / "data", tmp_path / "cache", generated=True)
+    popens = []
+
+    class FakePopen:
+        def __init__(self, argv):
+            self.argv = argv
+            popens.append(argv)
+
+        def wait(self):
+            return 0
 
     monkeypatch.setattr(
         "milabench.cli.cherrybin.prepare.get_multipack",
         lambda *a, **k: SimpleNamespace(packs={"resnet50": pack}),
     )
-
-    def fake_run(coro, **kwargs):
-        prepared.append(pack.config["name"])
-        coro.close()
-        _write(data / "FakeImageNet" / "done", "ok")
-        return 0
-
-    monkeypatch.setattr("milabench.cli.cherrybin.util.run_with_loggers", fake_run)
+    monkeypatch.setattr("milabench.cli.cherrybin.prepare.subprocess.Popen", FakePopen)
 
     args = SimpleNamespace(
         shared=str(tmp_path / "archive.db"),
         cache="",
         base=str(tmp_path),
+        no_stream=False,
+        config="cfg.yaml",
+        system="sys.yaml",
     )
     (tmp_path / "archive.db").write_bytes(b"x")
+
     assert Prepare.execute(args) == 0
-    assert prepared == ["resnet50"]
-    assert (data / "FakeImageNet" / "done").read_text() == "ok"
+    assert len(popens) == 1
+    argv = popens[0]
+    assert argv[1:4] == ["-m", "milabench", "prepare"]
+    assert argv[argv.index("--select") + 1] == "resnet50"
+    assert argv[argv.index("--config") + 1] == "cfg.yaml"
+    assert argv[argv.index("--system") + 1] == "sys.yaml"
 
 
 def test_prepare_execute_missing_archive(tmp_path):
     from milabench.cli.cherrybin.prepare import Prepare
 
-    args = SimpleNamespace(shared=str(tmp_path / "nope.db"), cache="", base=str(tmp_path))
+    args = SimpleNamespace(shared=str(tmp_path / "nope.db"), cache="", base=str(tmp_path), no_stream=False)
     assert Prepare.execute(args) == 1
+
+
+def test_is_full_archive_checkout(tmp_path):
+    data = tmp_path / "data"
+    cache = tmp_path / "cache"
+    db = tmp_path / "archive.db"
+    vllm = DummyPack("vllm", data, cache)
+    dino = DummyPack("dinov2", data, cache)
+    isolate_pack_dirs(vllm)
+    isolate_pack_dirs(dino)
+    _write(vllm.dirs.data / "a.bin", "a")
+    _write(dino.dirs.data / "b.bin", "b")
+    update_files(
+        str(db),
+        [
+            ("vllm", pack_roots(vllm)),
+            ("dinov2", pack_roots(dino)),
+        ],
+    )
+
+    assert is_full_archive_checkout(str(db), ["vllm", "dinov2"])
+    assert not is_full_archive_checkout(str(db), ["vllm"])
+    assert not is_full_archive_checkout(str(db), [])
+
+
+def test_prepare_full_archive_uses_checkout_all(tmp_path, monkeypatch):
+    from milabench.cli.cherrybin.prepare import Prepare
+
+    src_data = tmp_path / "src" / "data"
+    src_cache = tmp_path / "src" / "cache"
+    vllm = DummyPack("vllm", src_data, src_cache)
+    dino = DummyPack("dinov2", src_data, src_cache)
+    isolate_pack_dirs(vllm)
+    isolate_pack_dirs(dino)
+    _write(vllm.dirs.data / "v.bin", "v")
+    _write(dino.dirs.data / "d.bin", "d")
+    db = tmp_path / "archive.db"
+    update_files(
+        str(db),
+        [
+            ("vllm", pack_roots(vllm)),
+            ("dinov2", pack_roots(dino)),
+        ],
+    )
+
+    out_data = tmp_path / "node" / "data"
+    out_cache = tmp_path / "node" / "cache"
+    dest_vllm = DummyPack("vllm", out_data, out_cache)
+    dest_dino = DummyPack("dinov2", out_data, out_cache)
+    calls = []
+
+    def spy_checkout_all(*args, **kwargs):
+        calls.append("all")
+        from milabench.cli.cherrybin.util import materialize_checkout_all as real
+
+        return real(*args, **kwargs)
+
+    def spy_checkout(*args, **kwargs):
+        calls.append("one")
+        from milabench.cli.cherrybin.util import materialize_checkout as real
+
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "milabench.cli.cherrybin.prepare.get_multipack",
+        lambda *a, **k: SimpleNamespace(
+            packs={"vllm": dest_vllm, "dinov2": dest_dino},
+        ),
+    )
+    monkeypatch.setattr(
+        "milabench.cli.cherrybin.prepare.materialize_checkout_all",
+        spy_checkout_all,
+    )
+    monkeypatch.setattr(
+        "milabench.cli.cherrybin.prepare.materialize_checkout",
+        spy_checkout,
+    )
+
+    args = SimpleNamespace(
+        shared=str(db), cache="", base=str(tmp_path / "node"), no_stream=False
+    )
+    assert Prepare.execute(args) == 0
+    assert calls == ["all"]
+    assert (out_data / "v.bin").read_text() == "v"
+    assert (out_data / "d.bin").read_text() == "d"
+
+
+def test_prepare_subprocess_overlaps_checkout_and_propagates_failure(tmp_path, monkeypatch):
+    """The generated-dataset subprocess must be spawned before the checkout
+    runs (so they actually overlap) and only awaited afterwards -- and a
+    failing subprocess must still fail the overall command.
+    """
+    from milabench.cli.cherrybin import prepare as prepare_mod
+    from milabench.cli.cherrybin.prepare import Prepare
+
+    src_data = tmp_path / "src" / "data"
+    src_cache = tmp_path / "src" / "cache"
+    vllm = DummyPack("vllm", src_data, src_cache)
+    isolate_pack_dirs(vllm)
+    _write(vllm.dirs.data / "v.bin", "v")
+    db = tmp_path / "archive.db"
+    update_files(str(db), [("vllm", pack_roots(vllm))])
+
+    out_data = tmp_path / "node" / "data"
+    out_cache = tmp_path / "node" / "cache"
+    dest_vllm = DummyPack("vllm", out_data, out_cache)
+    generated = DummyPack("resnet50", out_data, out_cache, generated=True)
+
+    events = []
+
+    class FakePopen:
+        def __init__(self, argv):
+            self.argv = argv
+            events.append("spawn")
+
+        def wait(self):
+            events.append("wait")
+            return 1  # simulate the generated-dataset prepare failing
+
+    real_checkout_all = prepare_mod.materialize_checkout_all
+
+    def spy_checkout_all(*a, **k):
+        events.append("checkout")
+        return real_checkout_all(*a, **k)
+
+    monkeypatch.setattr(
+        "milabench.cli.cherrybin.prepare.get_multipack",
+        lambda *a, **k: SimpleNamespace(
+            packs={"vllm": dest_vllm, "resnet50": generated},
+        ),
+    )
+    monkeypatch.setattr("milabench.cli.cherrybin.prepare.subprocess.Popen", FakePopen)
+    monkeypatch.setattr(
+        "milabench.cli.cherrybin.prepare.materialize_checkout_all", spy_checkout_all
+    )
+
+    args = SimpleNamespace(
+        shared=str(db), cache="", base=str(tmp_path / "node"), no_stream=False
+    )
+    assert Prepare.execute(args) == 1
+    assert events == ["spawn", "checkout", "wait"]
+    assert (out_data / "v.bin").read_text() == "v"
+
+
+def test_prepare_subset_uses_per_bench_checkout(tmp_path, monkeypatch):
+    from milabench.cli.cherrybin.prepare import Prepare
+
+    src_data = tmp_path / "src" / "data"
+    src_cache = tmp_path / "src" / "cache"
+    vllm = DummyPack("vllm", src_data, src_cache)
+    dino = DummyPack("dinov2", src_data, src_cache)
+    isolate_pack_dirs(vllm)
+    isolate_pack_dirs(dino)
+    _write(vllm.dirs.data / "v.bin", "v")
+    _write(dino.dirs.data / "d.bin", "d")
+    db = tmp_path / "archive.db"
+    update_files(
+        str(db),
+        [
+            ("vllm", pack_roots(vllm)),
+            ("dinov2", pack_roots(dino)),
+        ],
+    )
+
+    out_data = tmp_path / "node" / "data"
+    out_cache = tmp_path / "node" / "cache"
+    dest_vllm = DummyPack("vllm", out_data, out_cache)
+    calls = []
+
+    def spy_checkout_all(*args, **kwargs):
+        calls.append("all")
+        from milabench.cli.cherrybin.util import materialize_checkout_all as real
+
+        return real(*args, **kwargs)
+
+    def spy_checkout(*args, **kwargs):
+        calls.append("one")
+        from milabench.cli.cherrybin.util import materialize_checkout as real
+
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "milabench.cli.cherrybin.prepare.get_multipack",
+        lambda *a, **k: SimpleNamespace(packs={"vllm": dest_vllm}),
+    )
+    monkeypatch.setattr(
+        "milabench.cli.cherrybin.prepare.materialize_checkout_all",
+        spy_checkout_all,
+    )
+    monkeypatch.setattr(
+        "milabench.cli.cherrybin.prepare.materialize_checkout",
+        spy_checkout,
+    )
+
+    args = SimpleNamespace(
+        shared=str(db), cache="", base=str(tmp_path / "node"), no_stream=False
+    )
+    assert Prepare.execute(args) == 0
+    assert calls == ["one"]
+    assert (out_data / "v.bin").read_text() == "v"
+
+
+def test_prepare_subset_with_a_bench_without_files(tmp_path, monkeypatch, capsys):
+    """A bench whose prepare downloads nothing (bert) has no entry in the archive: a subset
+    checkout that selects it warns and goes on, as the full archive checkout does."""
+    from milabench.cli.cherrybin.prepare import Prepare
+
+    src = DummyPack("vllm", tmp_path / "src" / "data", tmp_path / "src" / "cache")
+    other = DummyPack("dinov2", tmp_path / "src" / "data", tmp_path / "src" / "cache")
+    isolate_pack_dirs(src)
+    isolate_pack_dirs(other)
+    _write(src.dirs.data / "v.bin", "v")
+    _write(other.dirs.data / "d.bin", "d")
+    db = tmp_path / "archive.db"
+    update_files(str(db), [("vllm", pack_roots(src)), ("dinov2", pack_roots(other))])
+
+    out_data = tmp_path / "node" / "data"
+    out_cache = tmp_path / "node" / "cache"
+    packs = {
+        "vllm": DummyPack("vllm", out_data, out_cache),
+        "bert-fp16": DummyPack("bert-fp16", out_data, out_cache),
+    }
+    monkeypatch.setattr(
+        "milabench.cli.cherrybin.prepare.get_multipack",
+        lambda *a, **k: SimpleNamespace(packs=packs),
+    )
+
+    args = SimpleNamespace(shared=str(db), cache="", base=str(tmp_path / "node"), no_stream=False)
+    assert Prepare.execute(args) == 0
+    assert (out_data / "v.bin").read_text() == "v"
+    assert "nothing to check out for bert-fp16" in capsys.readouterr().out

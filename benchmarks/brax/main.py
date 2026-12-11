@@ -8,6 +8,7 @@ Original file is located at
 """
 import argparse
 import os
+import time
 
 from giving import give, given
 
@@ -102,6 +103,13 @@ def run():
         default=32,
     )
     parser.add_argument(
+        "--train-steps-per-eval",
+        type=int,
+        default=0,
+        help="PPO training steps between two logged rates; when set, --num-timesteps is "
+        "derived from it and --num-evals (0: use --num-timesteps)",
+    )
+    parser.add_argument(
         "--num-envs",
         type=int,
         default=8192,
@@ -110,10 +118,29 @@ def run():
     args = parser.parse_args()
 
     args.num_envs = resolve_num_envs(args.batch_size, args.num_minibatches)
+
+    if args.train_steps_per_eval > 0:
+        # Brax logs one rate per eval epoch and rounds each epoch up to whole training steps
+        # (batch_size * unroll_length * num_minibatches env steps). With 2M timesteps over
+        # 200 evals an epoch was a single ~0.1s training step on B200, so host-side jitter
+        # showed up directly in the rates. Size the run in whole training steps per epoch.
+        env_steps_per_training_step = args.batch_size * args.unroll_length * args.num_minibatches
+        args.num_timesteps = (
+            max(args.num_evals - 1, 1) * args.train_steps_per_eval * env_steps_per_training_step
+        )
     print(
         f"brax PPO: batch_size={args.batch_size}, "
         f"num_minibatches={args.num_minibatches}, num_envs={args.num_envs}"
     )
+
+    warmup_steps = 20
+    warmup_seen = {"count": 0}
+
+    def progress_fn(step, metrics):
+        if warmup_seen["count"] < warmup_steps:
+            warmup_seen["count"] += 1
+            return
+        give(**metrics)
 
     train(
         environment=envs.get_environment(env_name=args.env),
@@ -123,7 +150,7 @@ def run():
         entropy_cost=args.entropy_cost,
         normalize_observations=True,
         action_repeat=1,
-        progress_fn=lambda n, metrics: give(**metrics),
+        progress_fn=progress_fn,
         num_evals=args.num_evals,
         reward_scaling=args.reward_scaling,
         episode_length=args.episode_length,
@@ -144,7 +171,17 @@ def main():
 if __name__ == "__main__":
     with given() as gv:
         gv["?training/sps"].map(
-            lambda sps: {"task": "train", "rate": sps, "units": "steps/s"}
+            lambda sps: {"task": "train", "rate": sps, "units": "steps/s", "time": time.time()}
         ).give()
         gv["?eval/episode_reward"].map(lambda reward: -reward.item()).as_("loss").give()
         main()
+
+    # The run is over and its metrics are out: skip interpreter/C++ teardown, where
+    # XLA's runtime threads can abort with "terminate called after throwing an instance
+    # of '@' / FATAL: exception not rethrown" (rc -6) after all 180 rates were logged
+    # (brax, LynxResized_78a1cfcc and 6 times in LynxSizing). Same fix as purejaxrl.
+    import os
+    import sys
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)

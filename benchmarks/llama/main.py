@@ -15,6 +15,53 @@ import torchcompat.core as accelerator
 
 root = os.path.dirname(__file__)
 
+WIKITEXT_DATASET = "Milabench/wikitext"
+WIKITEXT_CONFIG = "wikitext-103-v1"
+WIKITEXT_REVISION = "a79fad1"
+# LLAMA official tokenizer is gated, this one is the same and public
+TOKENIZER = "hf-internal-testing/llama-tokenizer"
+
+
+def load_cached_wikitext(args, err):
+    """Train split saved by prepare, read from the datasets cache (no network).
+
+    Offline, datasets looks for the cache folder of config '<config>-data_dir=<config>', but the
+    online load saved it as '<config>-<hash of data_dir>', so load_dataset never finds it.
+    """
+    import glob
+    from datasets import Dataset, DatasetDict, concatenate_datasets
+    from datasets import config as ds_config
+
+    namespace, name = args.dataset_name.split("/")
+    pattern = os.path.join(
+        ds_config.HF_DATASETS_CACHE, f"{namespace}___{name}",
+        f"{args.dataset_config_name}*", "*", "*", "*-train*.arrow"
+    )
+    files = sorted(glob.glob(pattern))
+    if not files:
+        raise RuntimeError(f"no cached dataset in {pattern}") from err
+    builds = {os.path.dirname(f) for f in files}
+    if len(builds) > 1:
+        raise RuntimeError(f"several cached builds: {sorted(builds)}") from err
+    print(f"offline: loading {len(files)} cached arrow files from {builds.pop()}")
+    return DatasetDict({"train": concatenate_datasets([Dataset.from_file(f) for f in files])})
+
+
+def load_wikitext(args):
+    from datasets import load_dataset
+
+    try:
+        return load_dataset(
+            args.dataset_name,
+            args.dataset_config_name,
+            revision=args.dataset_rev,
+            data_dir=args.dataset_config_name,
+        )
+    except Exception as err:
+        if args.prepare:
+            raise
+        return load_cached_wikitext(args, err)
+
 
 def available_models():
     models = dict()
@@ -61,28 +108,22 @@ def huggingface_main(args, model, config):
     import transformers
     from transformers import LlamaForCausalLM, LlamaTokenizerFast
     from transformers.models.llama.configuration_llama import LlamaConfig
-    from datasets import load_dataset
-    
-    # Dataset here
     println("Dataset")
     dataset = load_dataset("Salesforce/wikitext", "wikitext-103-v1")
 
     println("Tokenizer")
     # LLAMA tokenizer official tokenizer is hidden behind a login
-    tokenizer = WrappedTokenizer(
-        LlamaTokenizerFast.from_pretrained(
-            "hf-internal-testing/llama-tokenizer",
-            model_max_length=256,
-            truncation=True,
-        )
+    hf_tokenizer = LlamaTokenizerFast.from_pretrained(
+        TOKENIZER,
+        model_max_length=256,
+        truncation=True,
     )
-
-    if args.pretrained and args.prepare:
-        model = LlamaForCausalLM.from_pretrained(config["_name_or_path"])
-
-    # Prepare is done
-    if args.prepare:
-        return 0
+    # Offline, transformers 5 does not fail when the tokenizer files are missing: it returns an
+    # empty tokenizer (3 tokens) that encodes every prompt to nothing, and the model then generates
+    # from an empty prompt (slow, meaningless rate).
+    if len(hf_tokenizer) < 1000:
+        raise RuntimeError(f"{TOKENIZER} has {len(hf_tokenizer)} tokens: its files are missing from the cache (prepare)")
+    tokenizer = WrappedTokenizer(hf_tokenizer)
     
     # We do not download LLAMA because it takes too long
     # we just instantiate an untrained one
@@ -93,7 +134,7 @@ def huggingface_main(args, model, config):
     if args.pretrained:
         model = LlamaForCausalLM.from_pretrained(
             config["_name_or_path"], 
-            device_map="cuda",
+            device_map=accelerator.device_type,
             torch_dtype=torch.bfloat16,
         )
     else:
@@ -137,6 +178,9 @@ def huggingface_main(args, model, config):
             eos_token_id=tokenizer.eos_token_id,
             max_new_tokens=256,
             truncation=True,
+            # static KV cache: fixed shapes for the bs=1 decode steps, which transformers then runs
+            # through torch.compile (the dynamic cache decode is launch bound)
+            cache_implementation="static",
         )
 
         for seq in sequences:
@@ -174,6 +218,9 @@ def main():
     parser.add_argument("--prepare", action="store_true")
     parser.add_argument("--cache", required=True, type=str)
     parser.add_argument("--pretrained", action="store_true", default=False)
+    parser.add_argument("--dataset_name", default=WIKITEXT_DATASET)
+    parser.add_argument("--dataset_config_name", default=WIKITEXT_CONFIG)
+    parser.add_argument("--dataset_rev", default=WIKITEXT_REVISION)
 
     #
     args = parser.parse_args()

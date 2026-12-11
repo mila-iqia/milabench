@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,11 @@ class BenchmarkRequirements:
             deps.extend(section.dependencies)
         return deps
 
+    def use_platform_constraints(self, backend: str) -> bool:
+        """True unless the backend section opts out (self-pinned stack)."""
+        section = self.backends.get(backend)
+        return section.platform_constraints if section else True
+
 
 @dataclass
 class BackendSection:
@@ -55,13 +62,38 @@ class BackendSection:
     enabled: bool = True
     dependencies: list[str] = field(default_factory=list)
     overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Set false for self-pinned stacks (e.g. unsloth intel extras) to skip
+    # platforms.toml platform/compat constraints for this benchmark only.
+    platform_constraints: bool = True
+
+    def get_platform_constraints(self) -> bool:
+        return self.platform_constraints
+
+
+TOML_NAME = re.compile(r"requirements(\.[\w-]+)?\.toml")
+
+
+def requirements_toml(benchmark_path: Path | str, name: str | None = None) -> Path:
+    """The requirements TOML of a benchmark: ``requirements.toml``, or ``requirements.<name>.toml`` for a named set
+    (a config entry's ``requirements: <name>``: one pack, several environments). A TOML path is returned as is."""
+    path = Path(benchmark_path)
+    if path.suffix == ".toml":
+        return path
+    return path / (f"requirements.{name}.toml" if name else "requirements.toml")
+
+
+def requirements_tomls(benchmark_dir: Path | str) -> list[Path]:
+    """Every requirements TOML of a benchmark directory: the default set first, then the named ones."""
+    path = Path(benchmark_dir)
+    found = sorted(p for p in path.glob("requirements*.toml") if TOML_NAME.fullmatch(p.name))
+    return sorted(found, key=lambda p: p.name != "requirements.toml")
 
 
 def has_toml_requirements(benchmark_path: Path | str) -> bool:
-    """Check if a benchmark directory has a requirements.toml file."""
+    """Check if a benchmark directory has a requirements.toml file (or the path is a requirements TOML)."""
     path = Path(benchmark_path)
     if path.is_file():
-        return path.name == "requirements.toml"
+        return bool(TOML_NAME.fullmatch(path.name))
     return (path / "requirements.toml").exists()
 
 
@@ -102,6 +134,10 @@ def load_benchmark_requirements(path: Path | str) -> BenchmarkRequirements:
             section.enabled = section_data.get("enabled", True)
             section.dependencies = section_data.get("dependencies", [])
             section.overrides = section_data.get("overrides", {})
+            section.platform_constraints = section_data.get(
+                "platform_constraints",
+                section_data.get("platform-constraints", True),
+            )
         else:
             section.enabled = False
 

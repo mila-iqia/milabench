@@ -12,7 +12,8 @@ import torch.nn.functional as F
 import lightning as L
 import torchvision.models as torchvision_models
 
-from benchmate.dataloader import imagenet_dataloader, dataloader_arguments
+from benchmate.dataloader import imagenet_dataloader, dataloader_arguments, GPUNormalize
+from benchmate.toggles import get_observation_count
 
 
 def criterion():
@@ -24,6 +25,14 @@ class TorchvisionLightning(L.LightningModule):
         super().__init__()
         self.model = model
         self.criterion = criterion()
+        self.normalize = None
+
+    def on_after_batch_transfer(self, batch, dataloader_idx):
+        # uint8 images from the workers: converted + normalized on the device, NHWC like the model
+        x, y = batch
+        if self.normalize is None:
+            self.normalize = GPUNormalize(x.device, dtype=torch.float, memory_format=torch.channels_last)
+        return self.normalize(x), y
 
     def training_step(self, batch, batch_idx):
         x, y = batch
@@ -32,7 +41,8 @@ class TorchvisionLightning(L.LightningModule):
         return loss
 
     def configure_optimizers(self):
-        optimizer = torch.optim.Adam(self.parameters(), lr=1e-3)
+        # fused: one kernel for the whole update
+        optimizer = torch.optim.Adam(self.parameters(), lr=1e-3, fused=torch.cuda.is_available())
         return optimizer
 
 
@@ -43,8 +53,8 @@ def prepare_voir():
     import torchcompat.core as accelerator
     
     observer = BenchObserver(
-        accelerator.Event, 
-        earlystop=100,
+        accelerator.Event,
+        earlystop=get_observation_count(100),
         batch_size_fn=lambda x: len(x[0]),
         raise_stop_program=False,
         stdout=True,
@@ -71,7 +81,10 @@ def main():
     )
     dataloader_arguments(parser)
     args = parser.parse_args()
-    model = getattr(torchvision_models, args.model)()
+    # NHWC: cuDNN's fastest convolutions on tensor cores, no layout transposes
+    model = getattr(torchvision_models, args.model)().to(memory_format=torch.channels_last)
+    # fixed input shapes: let cuDNN pick the fastest convolution algorithms
+    torch.backends.cudnn.benchmark = True
 
     import torchcompat.core as accelerator
   
@@ -84,7 +97,7 @@ def main():
     accelerator.set_enable_tf32(True)
 
     observer, monitor = prepare_voir()
-    loader = observer.loader(imagenet_dataloader(args, model, rank, world_size))
+    loader = observer.loader(imagenet_dataloader(args, model, rank, world_size, uint8=True))
 
     # train model
     trainer = L.Trainer(
@@ -96,11 +109,10 @@ def main():
         precision="bf16-mixed",
         enable_checkpointing=False,
         enable_progress_bar=False,
-        reload_dataloaders_every_n_epochs=1,
-        max_steps=120
+        max_steps=get_observation_count(200),
     )
 
-    with monitor(poll_interval=0.1):
+    with monitor(poll_interval=0.25):
         trainer.fit(model=model, train_dataloaders=loader)
     print("finished: ", rank)
 

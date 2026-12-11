@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import stat
 from types import SimpleNamespace
 
@@ -124,6 +125,21 @@ class TestShrinkAllocation:
         assert _exclude_host_count(["--exclude", "tri0001"]) == 1
         assert _exclude_host_count(["--", "cmd"]) == 0
 
+    def test_nodelist_one_task_per_listed_node(self, monkeypatch):
+        # A subset of a larger allocation: one task per listed node, not the
+        # job's task count.
+        monkeypatch.setenv("SLURM_JOB_NUM_NODES", "4")
+        out = _shrink_srun_allocation_for_exclude(
+            ["-w", "tri[0002-0003]", "--", "cmd"]
+        )
+        assert out[:3] == ["--nodes=2", "--ntasks=2", "--ntasks-per-node=1"]
+        assert out[3:] == ["-w", "tri[0002-0003]", "--", "cmd"]
+
+    def test_nodelist_respects_explicit_nodes_override(self, monkeypatch):
+        monkeypatch.setenv("SLURM_JOB_NUM_NODES", "4")
+        args = ["--nodes=1", "-w", "tri0002", "--", "cmd"]
+        assert _shrink_srun_allocation_for_exclude(args) == args
+
 
 class TestFilterNodes:
     def test_exclude_main(self):
@@ -150,7 +166,14 @@ class TestNormalizeAndSsh:
         argv = _ssh_argv(NODES[1], ["env", "SLURM_NODEID=1", "cmd"])
         assert argv[0] == "ssh"
         assert "tester@172.30.1.2" in argv
-        assert argv[-4:] == ["--", "env", "SLURM_NODEID=1", "cmd"]
+        assert argv[-2] == "--"
+        assert shlex.split(argv[-1]) == ["env", "SLURM_NODEID=1", "cmd"]
+
+    def test_ssh_argv_quotes_shell_metacharacters(self):
+        # ssh re-parses the remote command with the remote shell
+        command = ["env", "PS1=(env) ", "main.py", "batch_size=auto_batch(8)"]
+        argv = _ssh_argv(NODES[1], command)
+        assert shlex.split(argv[-1]) == command
 
 
 class TestNativeSrun:
@@ -230,15 +253,16 @@ class TestSshFallback:
         monkeypatch.setattr(
             srun_mod,
             "_load_system",
-            lambda: {"nodes": NODES, "sshkey": None},
+            lambda: {"nodes": NODES, "sshkey": None, "env": {"NCCL_IB_HCA": "mlx5_0"}},
         )
 
         seen = {}
 
-        def fake_run_on_nodes(nodes, command, sshkey=None, *, all_nodes=None):
+        def fake_run_on_nodes(nodes, command, sshkey=None, *, all_nodes=None, env=None):
             seen["nodes"] = [n["name"] for n in nodes]
             seen["command"] = command
             seen["all_nodes"] = [n["name"] for n in all_nodes]
+            seen["env"] = env
             return 0
 
         monkeypatch.setattr(srun_mod, "run_on_nodes", fake_run_on_nodes)
@@ -252,6 +276,7 @@ class TestSshFallback:
         assert seen["nodes"] == ["tri0002", "tri0003"]
         assert seen["command"] == ["benchrun", "--nnodes=3"]
         assert seen["all_nodes"] == ["tri0001", "tri0002", "tri0003"]
+        assert seen["env"] == {"NCCL_IB_HCA": "mlx5_0"}
 
     def test_execute_missing_command(self, no_srun, monkeypatch):
         monkeypatch.setattr(
@@ -302,6 +327,7 @@ class TestSshFallback:
         assert len(started) == 2
 
         argv0, info0 = started[0]
+        argv0 = _remote_words(argv0)
         assert info0["node"] == "tri0002"
         # Step-local ids among launched workers (same as native ``srun -x main``).
         assert "SLURM_NODEID=0" in argv0
@@ -310,8 +336,38 @@ class TestSshFallback:
         assert argv0[-2:] == ["benchrun", "main.py"]
 
         argv1, info1 = started[1]
+        argv1 = _remote_words(argv1)
         assert info1["node"] == "tri0003"
         assert "SLURM_NODEID=1" in argv1
+
+    def test_run_on_nodes_forwards_system_env(self, monkeypatch):
+        started = []
+
+        class FakeMP:
+            def __init__(self, timeout=None, constructor=None):
+                pass
+
+            def start(self, argv, info=None):
+                started.append(list(argv))
+
+            def __iter__(self):
+                return iter(())
+
+        monkeypatch.setattr(srun_mod, "Multiplexer", FakeMP)
+
+        env = {"NCCL_SOCKET_IFNAME": "eth1", "NCCL_PROTO": "^LL"}
+        run_on_nodes(NODES[1:2], ["benchrun", "main.py"], all_nodes=NODES, env=env)
+
+        words = _remote_words(started[0])
+        # ssh joins and re-parses the command: "^LL" must survive quoting
+        assert "NCCL_SOCKET_IFNAME=eth1" in words
+        assert "NCCL_PROTO=^LL" in words
+        assert words.index("NCCL_PROTO=^LL") < words.index("benchrun")
+
+
+def _remote_words(argv: list[str]) -> list[str]:
+    """Split the quoted remote command (last ssh argv item) back into words."""
+    return argv[:-1] + shlex.split(argv[-1])
 
 
 def _parse_env_assignments(argv: list[str]) -> dict[str, str]:
@@ -462,6 +518,7 @@ class TestBenchrunThroughSrun:
 
         worker_ranks = []
         for argv, info in started:
+            argv = _remote_words(argv)
             env = _parse_env_assignments(argv)
             assert "SLURM_NODEID" in env
             bench_argv = _benchrun_argv_from_remote(argv)
@@ -617,3 +674,34 @@ class TestTorchrunSrunMainRank:
             a == "--node-rank" or a.startswith("--node-rank=")
             for a in worker_argv[: worker_argv.index("--")]
         )
+
+    def test_accelerate_srun_machine_rank(self):
+        import subprocess
+
+        from milabench.commands import PackCommand
+        from milabench.commands.srun import AccelerateSrun, SlurmMachineRank, SrunExceptMain
+
+        pack = self._stub_pack(devices=(0, 1))
+        type(pack).resolve_argument = lambda self, name, default: default
+        plan = AccelerateSrun(PackCommand(pack, "main.py", "--repeats", "30"))
+
+        main, worker = plan.executors
+        assert isinstance(worker, SrunExceptMain)
+        main_argv = main.argv()
+        assert "--machine_rank=0" in main_argv
+        assert "--num_machines=3" in main_argv
+        assert "--main_process_ip=172.30.1.1" in main_argv
+
+        worker_argv = worker.argv()
+        assert worker_argv[:5] == ["milabench", "slurm", "srun", "-x", "tri0001"]
+        assert "--machine_rank=SLURM" in worker_argv
+        assert "--machine_rank=0" not in worker_argv
+
+        # the wrapper substitutes SLURM_NODEID + 1, leaving the other arguments untouched
+        script = SlurmMachineRank.SCRIPT.replace('exec "$@"', 'printf "%s\\n" "$@"')
+        out = subprocess.run(
+            ["sh", "-c", script, "sh", "accelerate", "--machine_rank=SLURM", "a b", "--x=SLURM"],
+            env={"SLURM_NODEID": "1", "PATH": os.environ["PATH"]},
+            capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+        assert out == ["accelerate", "--machine_rank=2", "a b", "--x=SLURM"]

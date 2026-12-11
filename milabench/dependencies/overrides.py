@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .platforms import PlatformConfig, OverrideConfig
-from .requirements import load_benchmark_requirements
+from .requirements import load_benchmark_requirements, requirements_toml
 
 
 @dataclass
@@ -68,9 +68,9 @@ def get_overrides(
                 result[pkg_name] = resolved
 
     # Benchmark-level overrides (supersede platform for same package)
-    benchmark_path = Path(benchmark_path)
-    if (benchmark_path / "requirements.toml").exists():
-        reqs = load_benchmark_requirements(benchmark_path)
+    toml = requirements_toml(benchmark_path)
+    if toml.exists():
+        reqs = load_benchmark_requirements(toml)
         section = reqs.backends.get(backend)
         if section and section.overrides:
             for pkg_name, override_data in section.overrides.items():

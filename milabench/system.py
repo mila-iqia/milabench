@@ -1,12 +1,13 @@
 import contextvars
 from copy import deepcopy
+from functools import lru_cache
 import os
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import yaml
-from voir.instruments.gpu import get_gpu_info
+from voir.instruments.gpu import get_gpu_info as _get_gpu_info
 
 from .fs import XPath
 from .merge import merge
@@ -14,6 +15,19 @@ from .network import resolve_addresses
 
 system_global = contextvars.ContextVar("system", default=None)
 multirun_global = contextvars.ContextVar("multirun", default=None)
+
+
+@lru_cache(maxsize=1)
+def get_gpu_info():
+    """Single, cached entry point for GPU discovery.
+
+    NVML queries are expensive and every caller used to trigger its own
+    fresh sweep of every GPU on the machine; this is the one place in
+    milabench that talks to ``voir.instruments.gpu`` directly, so the result
+    can be shared instead of re-queried per call. Call ``cache_clear()`` if
+    the underlying GPU backend is swapped (e.g. in tests).
+    """
+    return _get_gpu_info()
 
 def get_gpu_capacity(strict=False):
     try:
@@ -67,20 +81,41 @@ def print_once(*args, **kwargs):
 warn_no_config = print_once("No system config found, using defaults")
 
 
-_global_options = {}
+
+# ContextVar (not a plain dict) so that concurrently-running benchmark
+# packs — each executed as its own `asyncio.create_task` in
+# `ListCommand.execute` (commands/__init__.py) — each see only their own
+# resolved options. A plain shared dict let sibling tasks race to
+# overwrite each other's entries between argv resolution and the
+# `overrides_snapshot()` call in `execute_command` (commands/executors.py),
+# so a pack's recorded metadata could end up reflecting whichever sibling
+# pack last wrote to the dict rather than its own values. Same pattern
+# already used for `system_global` above: mutate a copy, then `.set()` it,
+# never mutate the existing dict in place (in-place mutation would still
+# be visible across tasks since they'd share the same dict object).
+_global_options_var: contextvars.ContextVar = contextvars.ContextVar(
+    "global_options", default=None
+)
+
 
 def _track_options(name, type, default, value):
     """This is just a helper so command line can display the options"""
-    global _global_options
-
     try:
-        _global_options[name] = {
+        current = _global_options_var.get()
+        updated = dict(current) if current else {}
+        updated[name] = {
             "type": type,
             "default": default,
-            "value": value
-        } 
-    except:
+            "value": value,
+        }
+        _global_options_var.set(updated)
+    except Exception:
         pass
+
+
+def get_tracked_options() -> dict:
+    """Return the sizer/system options resolved so far in the current context."""
+    return _global_options_var.get() or {}
 
 
 def as_environment_variable(name):
@@ -218,11 +253,11 @@ def option(name, etype, default=None):
     if final_value is None:
         return None
     try:
-        value = etype(final_value)
-        lookup[frags[-1]] = value
-        return value
+        # The resolved value is not written back into the system options: it would replace the
+        # value of the system (a multirun pass) by the environment one for every later reader
+        return etype(final_value)
     except ValueError:
-        print(f"{name}={value} expected type {etype} got {type(value)}")
+        print(f"{name}={final_value} expected type {etype} got {type(final_value)}")
         return None
 
 
@@ -278,6 +313,16 @@ class SizerOptions:
     # Configuration for batch scaling
     config: str = defaultfield("sizer.config", str, None)
 
+    # Never predict a batch size larger than the largest one observed to run (perf > 0)
+    # in the scaling config: the memory fit is linear and extrapolates far past what works
+    cap_observed: bool = defaultfield("sizer.cap_observed", int, 0)
+
+    # Replace the fixed overhead (median NVML - allocator gap of the observations) used by the
+    # torchmem fit: "8192 MiB" or a share of the capacity "10%". The measured gap is specific to
+    # the GPU / software stack of the observations (on ROCm the allocator caches most of the
+    # device), set this when sizing a GPU from another GPU's scaling file.
+    overhead_override: str = defaultfield("sizer.overhead_override", str, None)
+
     @property
     def autoscale(self):
         return self.enabled and self.multiple or self.capacity
@@ -288,9 +333,11 @@ class SizerOptions:
 
     @staticmethod
     def instance():
-        system_config = system_global.get() or {}
-        instance = SizerOptions(**system_config.get("options", {}).get("sizer", {}))
-        return instance
+        # Every field goes through option() (environment > system > default), like the other
+        # readers of these options. Passing the system values as arguments made the system win
+        # here and the environment win in option(): a multirun pass setting sizer.config read one
+        # file for the first pack and the MILABENCH_SIZER_CONFIG one for the others.
+        return SizerOptions()
 
     @property
     def size(self):
@@ -316,9 +363,8 @@ class CPUOptions:
 
     @staticmethod
     def instance():
-        system_config = system_global.get() or {}
-        instance =  CPUOptions(**system_config.get("options", {}).get("cpu", {}))
-        return instance
+        # see SizerOptions.instance
+        return CPUOptions()
 
     @property
     def cpu_max(self):
@@ -390,6 +436,18 @@ class Network:
 
 
 @dataclass
+class Serve:
+    # the port of the inference servers the benchmarks start (vLLM, SGLang, ...) and that their clients reach;
+    # every server launch and client reads it from here (system.yaml: options.serve.port, or
+    # MILABENCH_SERVE_PORT). llama.cpp picks a free port of its own
+    port: int = defaultfield("serve.port", int, 8000)
+
+
+def serve_port() -> int:
+    return option("serve.port", int, 8000)
+
+
+@dataclass
 class Report:
     lean: bool = defaultfield("report.lean", int, default=0)
 
@@ -401,6 +459,7 @@ class Options:
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
     torchrun: Torchrun = field(default_factory=Torchrun)
     network: Network = field(default_factory=Network)
+    serve: Serve = field(default_factory=Serve)
 
 @dataclass
 class GPUConfig:
@@ -544,7 +603,7 @@ def build_system_config(config_file, defaults=None, gpu=True):
     return config
 
 def overrides_snapshot():
-    return {name: value["value"] for name, value in _global_options.items()}
+    return {name: value["value"] for name, value in get_tracked_options().items()}
 
 
 def show_overrides(to_json=False):
@@ -552,7 +611,7 @@ def show_overrides(to_json=False):
     import copy
     config = {}
 
-    for name, value in _global_options.items():
+    for name, value in get_tracked_options().items():
         frags = name.split('.')
 
         dct = config

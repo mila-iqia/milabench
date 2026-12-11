@@ -2,17 +2,17 @@ from collections import defaultdict
 import contextvars
 import multiprocessing
 import os
+import re
 from copy import deepcopy
 import time
 from dataclasses import dataclass, field
 
 import numpy as np
 import yaml
-from voir.instruments.gpu import get_gpu_info
 from cantilever.core.statstream import StatStream
 
 from .syslog import syslog
-from .system import CPUOptions, SizerOptions, system_global, option
+from .system import CPUOptions, SizerOptions, system_global, option, get_gpu_info
 from .validation.validation import ValidationLayer
 
 ROOT = os.path.dirname(__file__)
@@ -26,7 +26,8 @@ gpu_name_to_file = {
     "AMD Instinct MI325 OAM": "MI325",
     "AMD Instinct MI355 OAM": "MI355X",
     "NVIDIA H100 80GB HBM3": "H100",
-    "NVIDIA L40S": "L40S"
+    "NVIDIA L40S": "L40S",
+    "NVIDIA RTX PRO 6000 Blackwell Server Edition": "RTXPRO6000",
 }
 
 
@@ -109,6 +110,70 @@ def observation_memory(obs):
     return to_octet(obs["memory"])
 
 
+# Lines of a failed run that mean it ran out of GPU memory (torch CUDA / ROCm, JAX)
+OOM_MARKERS = (
+    "OutOfMemoryError",
+    "CUDA out of memory",
+    "HIP out of memory",
+    "RESOURCE_EXHAUSTED: Out of memory",
+    # NCCL / CUDA runtime (c10 errors): "NCCL WARN Cuda failure 2 'out of memory'"
+    "'out of memory'",
+    "CUDA error: out of memory",
+    # Intel XPU (Level Zero): UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY
+    "OUT_OF_DEVICE_MEMORY",
+)
+
+# A run that crashed with a GPU this full ran out of memory, even when the message did not reach
+# its output (torchrun children aborting, SIGABRT): llm-full-mp-gpus at 183342 / 183359 MiB
+FULL_GPU_SHARE = 0.99
+
+# Return codes of a run killed from outside (executor timeout, scancel): not a memory failure
+KILLED = (-15, -9)
+
+
+def is_oom(obs):
+    """``{batch_size: N, oom: true}``: the run at this batch size ran out of GPU memory.
+
+    It has no memory / perf columns: it is left out of the fits and bounds the batch size.
+    """
+    return bool(obs.get("oom"))
+
+
+def measured(observations):
+    """Observations of runs that completed (not the OOM markers)."""
+    return [obs for obs in observations if not is_oom(obs)]
+
+
+def completed(obs):
+    """A run that went through: a measurement with a rate, or with memory and no perf column at
+    all (the entries copied without their perf, the -nodes benchmarks from their -gpus)."""
+    if is_oom(obs) or not obs.get("batch_size"):
+        return False
+    return (obs.get("perf") or 0) > 0 or ("perf" not in obs and bool(obs.get("memory")))
+
+
+def oom_bound(observations):
+    """Smallest batch size that ran out of memory and that no completed run reached, or None.
+
+    An OOM below a batch size that completed is outdated (code / memory changes). At the same
+    batch size the latest observation decides: a completion after the OOM supersedes it, an OOM
+    after a completion means the size is at the edge and fails some of the time (dimenet 3472:
+    ran, OOM, ran, OOM, then 1 of 8 runs OOM in LynxResized_78a1cfcc).
+    """
+    latest = {}
+    for i, obs in enumerate(observations):
+        if not obs.get("batch_size") or not (is_oom(obs) or completed(obs)):
+            continue
+        bs, when = int(obs["batch_size"]), (int(obs.get("time") or 0), i)
+        if bs not in latest or when >= latest[bs][0]:
+            latest[bs] = (when, is_oom(obs))
+
+    ooms = [bs for bs, (_, oom) in latest.items() if oom]
+    ran = [bs for bs, (_, oom) in latest.items() if not oom]
+    largest_ran = max(ran, default=0)
+    return min((b for b in ooms if b > largest_ran), default=None) if ooms else None
+
+
 def _max_allocated_mib(payload):
     """Max ``max_allocated`` across a torchmem/jaxmem per-device payload."""
     if not payload:
@@ -178,6 +243,7 @@ OBSERVATION_METADATA_KEYS = ("backend", "flavor", "torch", "torch_local")
 
 OBSERVATION_FIELD_ORDER = (
     "batch_size",
+    "oom",
     "perf",
     "cpu",
     "memory",
@@ -318,7 +384,8 @@ def _fit_torchmem_vs_batch(observations):
         _, alloc = pair
         batches.append(float(obs["batch_size"]))
         allocs.append(alloc)
-    if len(batches) < 2:
+    # two runs at the same batch size give no slope (singular fit)
+    if len(set(batches)) < 2:
         return None
     alpha, beta = np.polyfit(batches, allocs, deg=1)
     if alpha <= 0:
@@ -377,13 +444,13 @@ class Sizer:
         return mem, size
     
     def _scaling_v2(self, config):
-        data = config.get("observations", [])
+        data = measured(config.get("observations", []))
 
         data = list(sorted(data, key=lambda x: x["batch_size"]))
 
         mem = [observation_memory(v) for v in data]
         size = [float(v["batch_size"]) for v in data]
-        perf = [float(v["perf"]) for v in data]
+        perf = [float(v.get("perf") or 0) for v in data]  # -nodes copies have no perf
 
         return mem, size, perf
 
@@ -431,8 +498,8 @@ class Sizer:
         Returns ``None`` when there is not enough usable data (caller should
         keep the ``auto_batch`` default).
         """
-        if len(mem) <= 1:
-            syslog(f"Not enough data for {bench_name}")
+        if len(mem) <= 1 or len(set(size)) < 2:
+            syslog(f"Not enough data for {bench_name}: needs observations at two batch sizes")
             return None
 
         # Constant / all-zero memory (e.g. torchmem: 0 MiB) → singular LSTSQ.
@@ -473,6 +540,13 @@ class Sizer:
         if fixed is None or fit is None:
             return None
 
+        if (override := self.options.overhead_override) is not None:
+            override = str(override).strip()
+            if override.endswith("%"):
+                fixed = capacity * float(override[:-1]) / 100
+            else:
+                fixed = to_octet(override)
+
         alpha, beta = fit
         newsize_f = (capacity - fixed - beta) / alpha
         final_size = self._finalize_batch_size(newsize_f)
@@ -491,6 +565,58 @@ class Sizer:
         return final_size
 
     def auto_size(self, benchmark, capacity):
+        result = self._auto_size(benchmark, capacity)
+        config = self.benchscaling(benchmark) or {}
+        observations = config.get("observations", [])
+
+        if result is None:
+            # no fit (one batch size completed) but one ran out of memory: bisect between them
+            result = oom_bound(observations)
+            if result is None:
+                return None
+
+        # a run is a measurement with a rate, or with memory and no perf column at all: the entries
+        # copied without their perf (the -nodes benchmarks from their -gpus, same batch per GPU)
+        ran = [int(obs["batch_size"]) for obs in observations if completed(obs)]
+        bad = oom_bound(observations)
+        if bad is not None:
+            # a size that also ran out of memory (more recently) is not one that runs
+            ran = [b for b in ran if b < bad]
+        result = self._bound_by_oom(result, observations, ran, config)
+
+        if not self.options.cap_observed:
+            return result
+
+        if ran and result > max(ran):
+            if self.should_log(("cap", id(config))):
+                syslog("Sizer: capped predicted batch {} to the largest observed batch {}", result, max(ran))
+            return max(ran)
+        return result
+
+    def _bound_by_oom(self, result, observations, ran, config):
+        """Stay below a batch size that ran out of memory: bisect between the largest batch that
+        completed under it and the OOM one. Each run then either completes (new observation)
+        or runs out of memory again (new, smaller OOM marker), until they meet."""
+        bad = oom_bound(observations)
+        if bad is None or result < bad:
+            return result
+
+        low = max((b for b in ran if b < bad), default=0)
+        new = self._finalize_batch_size((low + bad) / 2)
+        if new >= bad:
+            new = bad - 1
+        if new <= low:
+            # nothing left to try between them: the largest batch that completed
+            new = max(low, 1)
+
+        if self.should_log(("oom", id(config))):
+            syslog(
+                "Sizer: batch {} ran out of memory before, predicted {} -> {} (largest completed below: {})",
+                bad, result, new, low,
+            )
+        return new
+
+    def _auto_size(self, benchmark, capacity):
         capacity = self.get_capacity(capacity)
 
         if capacity is None:
@@ -499,8 +625,9 @@ class Sizer:
 
         config = self.benchscaling(benchmark)
 
+        # no profile for this benchmark: the caller keeps the configured batch size (not 1)
         if not config:
-            return 1
+            return None
 
         if isinstance(benchmark, str):
             bench_name = benchmark
@@ -514,7 +641,7 @@ class Sizer:
             mem, size = self._scaling_v1(config)
             return self._auto_size_legacy(mem, size, capacity, bench_name)
 
-        observations = config.get("observations", [])
+        observations = measured(config.get("observations", []))
         result = self._auto_size_fixed_torchmem(observations, capacity, bench_name)
         if result is not None:
             return result
@@ -558,7 +685,16 @@ class Sizer:
             return None
 
         # Prefer NVML ``memory`` when present so fit checks match auto_size capacity.
-        data = config["observations"]
+        # Only runs with a rate: the -nodes entries are copied from -gpus without their perf.
+        observations = config["observations"]
+        data = [obs for obs in measured(observations) if (obs.get("perf") or 0) > 0]
+        # not a batch size that ran out of memory (or a larger one), even if it completed once
+        bad = oom_bound(observations)
+        if bad is not None:
+            data = [obs for obs in data if int(obs["batch_size"]) < bad]
+        if not data:
+            # no perf to choose from: the largest batch that fits, when auto sizing is on
+            return self.auto_size(benchmark, capacity) if self.options.auto else None
         data = list(sorted(data, key=lambda x: x["perf"], reverse=True))
 
         for obs in data:
@@ -665,6 +801,9 @@ class BenchStats:
     max_usage: StatStream = field(default_factory=lambda: StatStream(drop_first_obs=0))
     torchmem_usage: StatStream = field(default_factory=lambda: StatStream(drop_first_obs=0))
     jaxmem_usage: StatStream = field(default_factory=lambda: StatStream(drop_first_obs=0))
+    oom: bool = False
+    # a GPU reached FULL_GPU_SHARE of its memory
+    full: bool = False
 
     def max_memory_usage(self):
         for stream in (self.torchmem_usage, self.jaxmem_usage, self.max_usage):
@@ -755,6 +894,8 @@ class MemoryUsageExtractor(ValidationLayer):
             for device, data in gpudata.items():
                 usage, total = data.get("memory", [0, 1])
                 stat.max_usage += usage
+                if total and usage >= FULL_GPU_SHARE * total:
+                    stat.full = True
 
         if torchmem := entry.data.get("torchmem"):
             if (usage := _max_allocated_mib(torchmem)) is not None:
@@ -767,6 +908,13 @@ class MemoryUsageExtractor(ValidationLayer):
         if rate := entry.data.get("rate"):
             stat.perf += rate
  
+    def on_line(self, entry):
+        if self.filepath is None or not isinstance(entry.data, str):
+            return
+
+        if any(marker in entry.data for marker in OOM_MARKERS):
+            self.benchstat(entry.pack.config["name"]).oom = True
+
     def on_stop(self, entry):
         stat = self.benchstat(entry.pack.config["name"])
         stat.early_stopped.append(True)
@@ -784,9 +932,21 @@ class MemoryUsageExtractor(ValidationLayer):
 
         stats.active_count -= 1
         stats.rc.append(rc)
+        if rc not in (0, *KILLED) and stats.full:
+            stats.oom = True
 
         if stats.batch_size.current_count <= 0 and int(stats.batch_size.avg) == 0:
             syslog("MemoryUsageExtractor: Skipping missing batch_size {}", entry)
+            return
+
+        if (stats.active_count <= 0 and sum(stats.rc) != 0 and stats.oom
+                and stats.batch_size.min == stats.batch_size.max):
+            # the sizer stays below this batch size next time
+            self.push_oom_observation(stats, entry.pack)
+            try:
+                self.save()
+            except Exception as err:
+                print(f"MemoryUsageExtractor: Could not save scaling file because of {err}")
             return
 
         if stats.max_memory_usage() == float("-inf"):
@@ -794,7 +954,14 @@ class MemoryUsageExtractor(ValidationLayer):
             return
 
         if stats.active_count <= 0:
-            if sum(stats.rc) == 0:
+            if stats.batch_size.min != stats.batch_size.max:
+                # one observation is (average batch size, max memory): with different batch sizes
+                # per pack it pairs the memory of the largest batch with a batch size nobody ran
+                syslog(
+                    "MemoryUsageExtractor: packs of {} ran different batch sizes ({} to {}), not recorded",
+                    stats.benchname, int(stats.batch_size.min), int(stats.batch_size.max),
+                )
+            elif sum(stats.rc) == 0:
                 self.push_observation(stats, entry.pack)
             else:
                 syslog("MemoryUsageExtractor: Could not add scaling data because of a failure {}", stats.benchname)
@@ -823,6 +990,21 @@ class MemoryUsageExtractor(ValidationLayer):
         if stats.jaxmem_usage.current_count > 0:
             obs["jaxmem"] = f"{int(stats.jaxmem_usage.max)} MiB"
 
+        obs.update(_torch_backend_info(pack))
+
+        observations.append(obs)
+        config["observations"] = list(sorted(observations, key=lambda x: x["batch_size"]))
+
+    def push_oom_observation(self, stats, pack=None):
+        config = self.memory.setdefault(stats.benchname, dict())
+        observations = config.setdefault("observations", [])
+
+        obs = {
+            "batch_size": int(stats.batch_size.avg),
+            "oom": True,
+            "cpu": int(stats.cpu.avg),
+            "time": int(time.time()),
+        }
         obs.update(_torch_backend_info(pack))
 
         observations.append(obs)
@@ -859,12 +1041,20 @@ def arch_to_device(arch):
 on_cpu_count_set = []
 on_batch_size_set = []
 
+# (run_name, benchmark, default) -> batch size given to every pack of that benchmark in that run
+_group_batch_size = {}
+
 def broadcast(delegates, *args, **kwargs):
     for fun in delegates:
         try:
             fun(*args, **kwargs)
         except Exception as err:
             print(f"Error during broadcasting {fun} {err}")
+
+
+
+def resolved_gpus():
+    return get_gpu_info()["gpus"]
 
 
 def new_argument_resolver(pack):
@@ -876,7 +1066,7 @@ def new_argument_resolver(pack):
 
     arch = context.get("arch", "cpu")
     device_count_used = 1
-    device_count_system = len(get_gpu_info()["gpus"])
+    device_count_system = len(resolved_gpus())
 
     if hasattr(pack, "config"):
         device_count_used = len(pack.config.get("devices", [0]))
@@ -905,6 +1095,18 @@ def new_argument_resolver(pack):
     def batch_resize(default):
         val = default
 
+        # The packs of a benchmark (per GPU D0..Dn, per node) resolve their argv one by one:
+        # they all get the batch size of the first one, so an option or a scaling file changing
+        # in between cannot make them run different batch sizes
+        config = getattr(pack, "config", None) or {}
+        group = None
+        if config.get("run_name") is not None:
+            group = (config["run_name"], config.get("name"), default)
+        if gpu_opt.enabled and group in _group_batch_size:
+            val = _group_batch_size[group]
+            broadcast(on_batch_size_set, pack, default, val)
+            return val
+
         if gpu_opt.enabled:
             if (gpu_opt.add is not None or gpu_opt.mult is not None):
                 val = max(1, int(default * (gpu_opt.mult or 1)) + (gpu_opt.add or 0))
@@ -919,6 +1121,9 @@ def new_argument_resolver(pack):
                     val = default
                 else:
                     val = suggested
+
+            if group is not None:
+                _group_batch_size[group] = val
 
         broadcast(on_batch_size_set, pack, default, val)
         return val
@@ -961,6 +1166,10 @@ def new_argument_resolver(pack):
         return ex
 
     def auto_eval(arg):
+        # Not a format template (inline JSON, jinja, ...): leave it untouched
+        # instead of failing in str.format and logging the whole value.
+        if not looks_like_template(str(arg)):
+            return arg
         try:
             newvalue: str = str(arg).format(**context)
 
@@ -983,8 +1192,29 @@ def new_argument_resolver(pack):
         except KeyError as err:
             syslog("Couldn't resolve {} because of {}", arg, err)
             return arg
+        except (ValueError, IndexError) as err:
+            # Literal braces (jinja templates, inline JSON/python snippets)
+            # are not format fields: leave the argument untouched.
+            syslog("Couldn't format {} because of {}", arg, err)
+            return arg
 
     return auto_eval
+
+
+# A str.format replacement field: {name}, {name.attr}, {name[key]}, with an
+# optional !conversion and :format_spec. Placeholders are always identifiers.
+_FORMAT_FIELD = re.compile(r"\{[A-Za-z_]\w*(?:\.\w+|\[[^\]]*\])*(?:![rsa])?(?::[^{}]*)?\}")
+
+
+def looks_like_template(arg: str) -> bool:
+    """True when every brace of *arg* belongs to a format field (or is an
+    escaped ``{{`` / ``}}``), i.e. when ``str.format`` is meant to run on it.
+
+    Values such as ``MILABENCH_CONFIG={"run_name": ...}`` (JSON) are not
+    templates: formatting them raises and would only produce noise.
+    """
+    stripped = _FORMAT_FIELD.sub("", arg.replace("{{", "").replace("}}", ""))
+    return "{" not in stripped and "}" not in stripped
 
 
 def resolve_placeholder(pack, value):
@@ -1011,6 +1241,13 @@ def deduplicate_observation(scaling):
             continue
 
         observations = data.get("observations", [])
+        ooms = {}
+        for obs in observations:
+            if is_oom(obs):
+                key = int(obs["batch_size"])
+                if key not in ooms or obs.get("time", 0) > ooms[key].get("time", 0):
+                    ooms[key] = dict(obs)
+        observations = measured(observations)
         metadata_by_key = _metadata_templates_by_key(observations)
         duplicate_sets = defaultdict(list)
 
@@ -1096,6 +1333,8 @@ def deduplicate_observation(scaling):
                 obs,
                 metadata_by_key.get((obs["batch_size"], obs["cpu"]), {}),
             )
+
+        newobs.extend(ooms.values())
 
         # make sure observations are sorted
         newobs = list(sorted(newobs, key=lambda x: x["batch_size"]))

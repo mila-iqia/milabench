@@ -1,7 +1,7 @@
 import os
 from milabench.pack import Package
 
-from milabench.commands import AccelerateAllNodes
+from milabench.commands.srun import AccelerateSrun
 
 
 class Diffusion(Package):
@@ -35,7 +35,8 @@ class Diffusion(Package):
         if False:
             plan = VoirCommand(plan, cwd=main.parent)
 
-        return AccelerateAllNodes(plan).use_stdout()
+        # srun, not ssh, to reach the other nodes (ssh between compute nodes is refused on lynx)
+        return AccelerateSrun(plan).use_stdout()
 
 
 __pack__ = Diffusion

@@ -23,44 +23,58 @@ from gflownet.utils.misc import get_worker_device
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 
+from benchmate.metrics import StopProgram
 from benchmate.observer import BenchObserver
+
+
+# The rate is nodes per second. The molecules grow as the policy learns, so the rate rises
+# for about the first 35 steps (+25% on B200, +66% on MI355X) before it levels off: without a
+# warmup the score depended on where the run stopped. 35 warmup steps, then 60 measured.
+WARMUP_STEPS = 35
+MEASURED_STEPS = 60
 
 
 class SEHFragTrainerMonkeyPatch(SEHFragTrainer):
     def __init__(self, data, *args, **kwargs):
         self.data = data
         super().__init__(*args, **kwargs)
-        self.batch_size_in_nodes = []
         self.dl = None
+        self._resolved = None
 
         def batch_size(x):
-            """Measures the batch size as the sum of all nodes in the batch."""
-            try:
-                val = self.batch_size_in_nodes.pop()
-                return val
-            except IndexError:
-                return 0
+            """Measures the batch size as the sum of all nodes in the batch.
+
+            Called by the TimedIterator right after it gets the batch, before the loop body
+            resolves it: resolve it here and hand that to _maybe_resolve_shared_buffer, so the
+            count belongs to this batch (it was the previous batch's, and 0 for the first one).
+            """
+            batch = SEHFragTrainer._maybe_resolve_shared_buffer(self, x, self.dl)
+            self._resolved = (x, batch)
+            # total node count of the batched graph (no per-graph indexing, no device sync)
+            return int(batch.x.shape[0])
 
         self.observer = BenchObserver(
             accelerator.Event,
-            earlystop=65,
+            earlystop=WARMUP_STEPS + MEASURED_STEPS,
+            warmup=WARMUP_STEPS,
             batch_size_fn=batch_size,
-            raise_stop_program=False,
+            # Stop the run when the observer has its measures. gflownet's run loop cycles the
+            # loader, and restarting it after the early stop deadlocks: each worker locks its
+            # shared buffer (mp_buffer_size) when it writes a batch and only the main process
+            # unlocks it when it reads that batch, so the batches prefetched by the first loader
+            # leave their buffers locked and the workers of the second one block on them forever.
+            # (Before the warmup this was hidden: 65 logged rates went past voir's stop=60 and
+            # milabench ended the process; 60 measured rates do not.)
+            raise_stop_program=True,
             stdout=False,
         )
 
-    def _maybe_resolve_shared_buffer(self, *args, **kwargs):
-        batch = super()._maybe_resolve_shared_buffer(*args, **kwargs)
-
-        # Accumulate the size of all graphs in the batch measured in nodes.
-        acc = 0
-        n = len(batch)
-        for i in range(n):
-            elem = batch[i]
-            acc += elem.x.shape[0]
-
-        self.batch_size_in_nodes.append(acc)
-        return batch
+    def _maybe_resolve_shared_buffer(self, batch, dl):
+        if self._resolved is not None and self._resolved[0] is batch:
+            resolved = self._resolved[1]
+            self._resolved = None
+            return resolved
+        return super()._maybe_resolve_shared_buffer(batch, dl)
 
     def step(self, loss: Tensor):
         original_output = super().step(loss)
@@ -143,7 +157,7 @@ def main(
     config.overwrite_existing_exp = True
 
     config.num_training_steps = num_steps  # Change this to train for longer.
-    config.checkpoint_every = 5  # 500
+    config.checkpoint_every = 0
     config.validate_every = 0
     config.num_final_gen_steps = 0
     config.opt.lr_decay = 20_000
@@ -166,11 +180,17 @@ def main(
     else:
         config.algo.num_from_policy = batch_size
 
-    # This may need to be adjusted if the batch_size is made bigger
-    config.mp_buffer_size = 32 * 1024**2  # 32Mb
+    # 32Mb was sized for the default batch (128); a batch of 256 needs just over 32Mb,
+    # so grow it with the batch (with headroom) for the resized runs
+    config.mp_buffer_size = max(32, 64 * int(batch_size) // 128 + 8) * 1024**2
     trial = SEHFragTrainerMonkeyPatch(data, config, print_config=False)
-    trial.run()
-    trial.terminate()
+    try:
+        trial.run()
+    except StopProgram:
+        pass
+    finally:
+        # stops the sampling workers: left running, they keep the process from exiting
+        trial.terminate()
 
 
 if __name__ == "__main__":

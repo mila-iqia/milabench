@@ -49,7 +49,8 @@ def make_dataloader(args, info):
         generators=generators[info.category](info),
     )
     return DataLoader(
-        data, batch_size=args.batch_size, num_workers=args.num_workers
+        data, batch_size=args.batch_size, num_workers=args.num_workers,
+        pin_memory=True, persistent_workers=args.num_workers > 0,
     )
 
 class Runner:
@@ -63,11 +64,17 @@ class Runner:
         self.batch_size = args.batch_size
         self.info = models[args.model](args)
         self.model = self.info.model.to(self.device)
-        self.optimizer = optim.Adam(self.model.parameters(), lr=args.lr)
+        # fused: one kernel for the whole update, and the GradScaler inf check stays on the device
+        self.optimizer = optim.Adam(self.model.parameters(), lr=args.lr, fused=torch.cuda.is_available())
 
         # this cause the bench to fail for one model (reformer)
         # dtype=float_dtype(args.precision)
         self.model, self.optimizer = accelerator.optimize(self.model, optimizer=self.optimizer)
+
+        if args.compile:
+            # inductor: fuses the attention-free elementwise work (bias, gelu, dropout, layernorm,
+            # residual adds) that dominates these models at their batch sizes
+            self.model = torch.compile(self.model)
 
         if hasattr(self.info, "dataloader"):
             self.loader = self.info.dataloader
@@ -84,6 +91,9 @@ class Runner:
             self.amp_context = nullcontext
 
     def step(self, data):
+        # the gradients were never reset: every backward accumulated into the previous ones
+        # (an extra read + add per parameter); set_to_none lets backward write them directly
+        self.optimizer.zero_grad(set_to_none=True)
         with self.amp_context():
             outputs = self.model(**data)
 
@@ -116,7 +126,7 @@ class Runner:
         loader = observer.loader(self.loader)
     
         for data in loader:
-            data = {k: v.to(self.device) for k, v in data.items()}
+            data = {k: v.to(self.device, non_blocking=True) for k, v in data.items()}
             loss = self.step(data)
 
             observer.record_loss(loss)
@@ -183,6 +193,9 @@ def parser():
         choices=["fp16", "fp32", "tf32", "tf32-fp16", "bf16"],
         default="fp32",
         help="Precision configuration",
+    )
+    parser.add_argument(
+        "--compile", action="store_true", default=False, help="torch.compile the model"
     )
     parser.add_argument(
         "--num-workers",

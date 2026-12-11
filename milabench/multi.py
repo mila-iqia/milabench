@@ -6,7 +6,6 @@ from contextlib import contextmanager
 import traceback
 
 from filelock import FileLock, Timeout
-from voir.instruments.gpu import get_gpu_info
 
 from .capability import is_system_capable
 from .commands import NJobs, PerGPU
@@ -14,6 +13,7 @@ from .config import set_run_count
 from .fs import XPath
 from .config import get_base_folder
 from .pack import Package
+from .system import get_gpu_info
 from .remote import (
     is_main_local,
     is_multinode,
@@ -97,7 +97,7 @@ async def copy_base_to_workers(setup):
         # we copy the entire content of base
         #   FIXME: handle custom (venv, cache, data, etc...) directories
         #  
-        copy_plan = copy_folder(setup, SystemConfig().base)
+        copy_plan = copy_folder(setup, SystemConfig().base, mirror=("venv",))
         remote_task = asyncio.create_task(copy_plan.execute())
         await asyncio.wait([remote_task])
 
@@ -354,6 +354,11 @@ class MultiPackage:
         benchmarks_dir = here.parent / "benchmarks"
         pin_dir = here.parent / ".pin"
 
+        # Only the benchmarks of the config (after --select / --exclude), not every
+        # benchmark of the repository: one incompatible benchmark would block the pin
+        include = {XPath(pack.config["definition"]).name for pack in self.packs.values()}
+        print(f"Pinning the dependencies of: {', '.join(sorted(include))}")
+
         await pin_all(
             platform_config=platform_config,
             benchmarks_dir=benchmarks_dir,
@@ -361,6 +366,7 @@ class MultiPackage:
             from_scratch=from_scratch,
             extra_compile_args=extra_compile_args,
             overrides=version_overrides,
+            include=include,
         )
         return True
 

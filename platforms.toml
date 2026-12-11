@@ -3,9 +3,9 @@
 # Variables use str.format() syntax: {var_name}
 
 [vars]
-cuda = "130"
+cuda = "132"
 rocm = "7.2"
-torch = "2.10.0"
+torch = "2.15.0"
 # CPU has no real version dimension; placeholder so [vllm.cpu] keys
 # ("torch,backend_version") and compat conditions can address it.
 cpu = "0"
@@ -24,11 +24,13 @@ cpu = "0"
 # does not list it in build-system.requires. uv then fails unless click is
 # already in the venv and we install with --no-build-isolation.
 #
+# pybind11: megatron-core (megatron, slime) imports it in setup.py.
+#
 # Only used by the TOML-based install path (MILABENCH_USE_TOML_DEPS=1); the
 # legacy requirements-file path falls back to pack.py's own hardcoded default
 # instead of loading platforms.toml at all.
 [build]
-requires = ["setuptools", "wheel", "poetry", "uv", "flit_core", "maturin", "hatchling", "click"]
+requires = ["setuptools", "wheel", "poetry", "uv", "flit_core", "maturin", "hatchling", "click", "pybind11"]
 
 # ─── Pin Discovery ────────────────────────────────────────────────────────────
 # At pin time, milabench fetches the torch wheel index and discovers which
@@ -43,6 +45,14 @@ latest_patch_only = true                    # keep only latest patch per minor (
 platforms = ["manylinux_2_28_x86_64", "manylinux_2_28_aarch64"]  # pin for both arches
 # python = "cp312"                         # auto-detected if omitted
 
+# XPU wheel filenames don't follow the cu/rocm convention so combinations are
+# listed manually. Intel's own index (pytorch-extension.intel.com) no longer
+# ships torch for cp312; the official +xpu wheels live on pytorch.org
+# (torch/torchvision/torchaudio, local tag +xpu). Backend version is "".
+xpu_combinations = [
+    { torch = "2.10.0" },   # torch 2.10.0+xpu from download.pytorch.org/whl/xpu
+]
+
 # ─── CUDA Backend ─────────────────────────────────────────────────────────────
 # [cuda] requires: vendor Python packages installed into every CUDA venv
 # (hardware-stack bindings, not OS/apt packages). nvidia-ml-py provides
@@ -55,9 +65,12 @@ requires = ["nvidia-ml-py"]
 index-url = "https://pypi.org/simple"
 extra-index-url = [
     "https://download.pytorch.org/whl/cu{cuda}",
-    "https://flashinfer.ai/whl/cu{cuda}",
 ]
 find-links = [
+    # milabench wheel cache for this torch/cuda combo. Also mirrors the flashinfer wheels it pins
+    # (flashinfer-cubin >= 0.7 and flashinfer-jit-cache(-sm*) are not on PyPI): the flashinfer.ai
+    # index answers 429 under uv's unsafe-best-match, and their GitHub release lists every
+    # arch/cuda variant (~9.5 GB). Mirror with scripts/mirror_flashinfer.sh when bumping flashinfer.
     "https://github.com/milabench/wheels/releases/expanded_assets/torch{torch_short}-cu{cuda}",
     "https://storage.googleapis.com/jax-releases/jax_cuda_releases.html",
     "https://data.pyg.org/whl/torch-{torch}+cu{cuda}.html",
@@ -77,6 +90,12 @@ pydantic = ">=2,<3"
 
 [rocm]
 requires = []
+# Dropped from the resolution (uv --override with a never-true marker):
+# xgrammar requires `triton` on linux/x86_64, which resolves to the CUDA build
+# from PyPI and overwrites triton-rocm's `triton` module (import segfaults).
+# torchtitan requires attn-gym[linear] (Qwen3.5/3.8 kernels: CuTe DSL / cuDNN,
+# CUDA only), which pulls nvidia-cutlass-dsl and cuda-bindings.
+exclude = ["triton", "attn-gym"]
 
 [rocm.indexes]
 index-url = "https://pypi.org/simple"
@@ -87,6 +106,9 @@ extra-index-url = [
 ]
 find-links = [
     "https://github.com/milabench/wheels/releases/expanded_assets/torch{torch_short}-rocm{rocm}",
+    # Locally built milabench/wheels (WHEELS_DIR=$MILABENCH_WHEELS_DIR/torch<X.Y>-rocm<X.Y>);
+    # skipped when unset or missing. Use $VAR, not ${VAR}: the entry goes through str.format.
+    "$MILABENCH_WHEELS_DIR/torch{torch_short}-rocm{rocm}",
 ]
 [rocm.constraints]
 voir = ">=0.2.23"
@@ -128,18 +150,31 @@ gymnax = ">=0.0.8"
 pydantic = ">=2,<3"
 
 # ─── XPU Backend ──────────────────────────────────────────────────────────────
+# XPU device support is built into torch >= 2.5 (torch-xpu-ops); Intel stopped
+# releasing IPEX/oneccl_bind_pt wheels after torch 2.8, so no vendor packages
+# are injected. The oneCCL runtime arrives as torch's own wheel dependency.
+
+[xpu]
+requires = ["dpctl"]
 
 [xpu.indexes]
-index-url = "https://pypi.org/simple"
+# Official +xpu wheels (torch, torchvision, torchaudio) on pytorch.org.
+# The pytorch.org CPU index is a fallback for pure-CPU builds (e.g. torchcodec).
+index-url = "https://download.pytorch.org/whl/xpu"
 extra-index-url = [
+    "https://pypi.org/simple",
     "https://download.pytorch.org/whl/cpu",
-    "https://pytorch-extension.intel.com/release-whl/stable/xpu/us/",
+]
+# torch-scatter/-cluster/-sparse publish no PyPI wheels; use the CPU-built
+# +ptXXXXcpu wheels (CPU-only extensions, dispatch through torch) 
+find-links = [
+    "https://data.pyg.org/whl/torch-{torch}+cpu.html",
+    # "https://github.com/milabench/wheels/releases/expanded_assets/torch{torch_short}-xpu{xpu}",,
 ]
 
 [xpu.constraints]
 voir = ">=0.2.23"
 torchcompat = ">=1.0.0"
-gymnax = ">=0.0.8"
 pydantic = ">=2,<3"
 
 # ─── Compatibility Matrix ─────────────────────────────────────────────────────
@@ -189,8 +224,15 @@ pydantic = ">=2,<3"
 # 0.16 -> 0.17 stabilization above. Source (compatibility matrix):
 #   https://docs.pytorch.org/audio/stable/installation.html#compatibility-matrix
 [compat.torchaudio]
+# The cpu index (for torchcodec) has newer patch releases than whl/rocm7.2
+# (2.11.1+cpu vs 2.11.0+rocm7.2) and would win the resolution.
+"rocm>=7.2,rocm<7.3,torch>=2.14,torch<2.15" = "==2.11.0+rocm7.2"
 "torch>=2.11" = ">=2.11"
 "torch>=2.10,torch<2.11" = ">=2.10,<2.11"
+
+# Same as torchaudio: 0.29.2+cpu would beat whl/rocm7.2's 0.29.1+rocm7.2.
+[compat.torchvision]
+"rocm>=7.2,rocm<7.3,torch>=2.14,torch<2.15" = "==0.29.1+rocm7.2"
 
 [compat.mslk]
 "torch>=2.12,torch<2.13" = ">=1.2,<1.3"
@@ -229,6 +271,15 @@ pydantic = ">=2,<3"
 "2.11.0,129" = { version = "0.26.0+cu129", find-links = "https://github.com/vllm-project/vllm/releases/expanded_assets/v0.26.0" }
 "2.11.0,130" = { version = "0.26.0", find-links = "https://github.com/vllm-project/vllm/releases/expanded_assets/v0.26.0" }
 
+# vLLM 0.33.0 pins torch==2.14.0; PyPI ships it for x86_64 and aarch64 (DGX Spark: no torch 2.15 + cu132
+# vLLM wheel for aarch64). Install with --set torch=2.14.0 --set cuda=130 (scripts/homelab/run.sh on aarch64).
+"2.14.0,130" = { version = "0.33.0", extra-index-url = "https://pypi.org/simple" }
+
+# milabench wheel for pytorch.org torch 2.15 + cu132 (no official vLLM targets torch 2.15:
+# 0.32.0 pins 2.13; built with its torch pin stripped, same as torch2.15-rocm10.0)
+# flashinfer-jit-cache has no cu132 build: the cu130 one runs on CUDA 13.2 (minor version compatibility)
+"2.15.0,132" = { version = "0.32.0+cu132", find-links = "https://github.com/milabench/wheels/releases/expanded_assets/torch2.15-cu132" }
+
 [vllm.cpu]
 # backend_version is the "cpu" placeholder from [vars] (always "0").
 # Each entry verified against the wheel's own METADATA (Requires-Dist: torch==...).
@@ -250,3 +301,9 @@ pydantic = ">=2,<3"
 # milabench wheel for pytorch.org torch 2.12 + rocm7.2 (no official wheels.vllm.ai match)
 "2.12.0,7.2" = { version = "0.18.1+rocm7.2", find-links = "https://github.com/milabench/wheels/releases/expanded_assets/torch2.12-rocm7.2" }
 "2.12.1,7.2" = { version = "0.18.1+rocm7.2", find-links = "https://github.com/milabench/wheels/releases/expanded_assets/torch2.12-rocm7.2" }
+
+# milabench wheel for pytorch.org torch 2.14.1 + rocm7.2 (vLLM 0.32.0 built with its torch pin stripped)
+"2.14.1,7.2" = { version = "0.32.0+rocm7.2", find-links = "https://github.com/milabench/wheels/releases/expanded_assets/torch2.14-rocm7.2" }
+
+# milabench wheel for pytorch.org torch 2.15 + rocm10.0 (vLLM 0.32.0 built with its torch pin stripped)
+"2.15.0,10.0" = { version = "0.32.0+rocm10.0", find-links = "https://github.com/milabench/wheels/releases/expanded_assets/torch2.15-rocm10.0" }

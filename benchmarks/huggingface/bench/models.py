@@ -26,7 +26,8 @@ def synthetic_dataset(info, args):
         generators=generators[info.category](info),
     )
     return DataLoader(
-        data, batch_size=args.batch_size, num_workers=args.num_workers
+        data, batch_size=args.batch_size, num_workers=args.num_workers,
+        pin_memory=True, persistent_workers=args.num_workers > 0,
     )
 
 

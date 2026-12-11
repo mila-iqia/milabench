@@ -7,7 +7,7 @@ import torch.nn as nn
 import torchvision.models as tvmodels
 import torchcompat.core as accelerator
 
-from benchmate.dataloader import imagenet_dataloader, dataloader_arguments
+from benchmate.dataloader import imagenet_dataloader, dataloader_arguments, GPUNormalize, GPUDecodeAugment
 from benchmate.metrics import StopProgram
 
 
@@ -62,6 +62,10 @@ def model_optimizer(args, model, device):
         model = torch.jit.trace(model, input)
         return model, model.parameters()
 
+    if "compile" in args.optim:
+        # inductor: fuses the elementwise ops (norms, activations, layer scale) around the matmuls / convs
+        return torch.compile(model), model.parameters()
+
     if "inductor" in args.optim:
         from functorch import make_functional_with_buffers
         from functorch.compile import make_boxed_func
@@ -98,8 +102,8 @@ def _main():
         type=str, 
         default="",
         nargs="+",
-        choices=["trace", "inductor", "script", "channel_last"],
-        help="Optimization to enable",
+        help="Optimization to enable (trace, inductor, script, channel_last, compile; "
+             "comma separated values too: milabench passes a list as one a,b token)",
     )
     parser.add_argument(
         "--model", type=str, help="torchvision model name", required=True
@@ -148,6 +152,10 @@ def _main():
     )
 
     args = parser.parse_args()
+    args.optim = [o for opt in args.optim for o in opt.split(",") if o]
+    for o in args.optim:
+        if o not in ("trace", "inductor", "script", "channel_last", "compile"):
+            parser.error(f"unknown --optim {o}")
 
     if args.iobench:
         iobench(args)
@@ -172,14 +180,20 @@ def train_epoch(args, model, criterion, optimizer, loader, device, dtype, scaler
     if hasattr(model, 'train'):
         model.train()
 
-    transform = dict(device=device, dtype=dtype)
+    memory_format = torch.contiguous_format
     if "channel_last" in args.optim:
-        transform["memory_format"] = torch.channels_last
+        memory_format = torch.channels_last
 
-    for inp, target in loader:
-        inp = inp.to(**transform)
-        target = target.to(device)
-        optimizer.zero_grad()
+    # uint8 images from the workers, converted + normalized on the device
+    if args.loader == "pytorch_gpu_decode":
+        # encoded JPEG from the workers: decoded + augmented on the device, a few batches ahead
+        batches = GPUDecodeAugment(device, dtype=dtype, memory_format=memory_format).prefetch(loader)
+    else:
+        normalize = GPUNormalize(device, dtype=dtype, memory_format=memory_format)
+        batches = ((normalize(inp), target.to(device, non_blocking=True)) for inp, target in loader)
+
+    for inp, target in batches:
+        optimizer.zero_grad(set_to_none=True)
 
         with scaling(scaler is not None, dtype):
             output = model(inp)
@@ -197,6 +211,8 @@ def trainbench(args):
     torch.manual_seed(args.seed)
 
     accelerator.set_enable_tf32(is_tf32_allowed(args))
+    # fixed input shapes: let cuDNN pick the fastest convolution algorithms
+    torch.backends.cudnn.benchmark = True
     device = accelerator.fetch_device(0)
 
     model = getattr(tvmodels, args.model)()
@@ -206,11 +222,13 @@ def trainbench(args):
 
     criterion = nn.CrossEntropyLoss().to(device)
 
-    optimizer = torch.optim.SGD(params, args.lr)
+    # fused: one kernel for the whole update, and the GradScaler inf check stays on the device
+    # (no host sync every step)
+    optimizer = torch.optim.SGD(params, args.lr, fused=accelerator.device_type == "cuda")
 
     model, optimizer = accelerator.optimize(model, optimizer=optimizer, dtype=float_dtype(args.precision))
 
-    train_loader = imagenet_dataloader(args, model)
+    train_loader = imagenet_dataloader(args, model, uint8=True)
 
     scaler = NoScale()
     if torch.cuda.is_available():
