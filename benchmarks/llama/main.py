@@ -109,24 +109,7 @@ def huggingface_main(args, model, config):
     from transformers import LlamaForCausalLM, LlamaTokenizerFast
     from transformers.models.llama.configuration_llama import LlamaConfig
     println("Dataset")
-    dataset = load_wikitext(args)
-
-    if args.prepare:
-        # The run loads the tokenizer offline: it must be in the hub cache as well
-        println("Tokenizer")
-        LlamaTokenizerFast.from_pretrained(TOKENIZER)
-        if args.pretrained:
-            # The run loads the weights offline: they must be in the hub cache.
-            # safetensors only, the repo also has the same weights as .bin
-            from huggingface_hub import snapshot_download
-
-            println("Weights")
-            snapshot_download(
-                config["_name_or_path"],
-                allow_patterns=["*.json", "*.safetensors"],
-            )
-        println("Prepare complete")
-        return 0
+    dataset = load_dataset("Salesforce/wikitext", "wikitext-103-v1")
 
     println("Tokenizer")
     # LLAMA tokenizer official tokenizer is hidden behind a login
