@@ -58,8 +58,13 @@ class SEHFragTrainerMonkeyPatch(SEHFragTrainer):
             earlystop=WARMUP_STEPS + MEASURED_STEPS,
             warmup=WARMUP_STEPS,
             batch_size_fn=batch_size,
-            # stop the run when the observer has its measures: gflownet's run loop cycles the
-            # loader, and restarting the multi-worker loader after the early stop hangs
+            # Stop the run when the observer has its measures. gflownet's run loop cycles the
+            # loader, and restarting it after the early stop deadlocks: each worker locks its
+            # shared buffer (mp_buffer_size) when it writes a batch and only the main process
+            # unlocks it when it reads that batch, so the batches prefetched by the first loader
+            # leave their buffers locked and the workers of the second one block on them forever.
+            # (Before the warmup this was hidden: 65 logged rates went past voir's stop=60 and
+            # milabench ended the process; 60 measured rates do not.)
             raise_stop_program=True,
             stdout=False,
         )
