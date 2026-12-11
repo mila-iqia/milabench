@@ -269,9 +269,13 @@ def _get_multipack(
         overrides = merge(overrides, {"*": {"dirs": {"venv": venv}}})
 
     if args.resume:
-        if "{"  in run_name and "}" in run_name:
-            run_pat = run_name
-            run_name = find_matching_runfolder(args.base, run_name)
+        # the run to resume: an exact name, or a pattern ("name.{time}") matching one run of base/runs
+        if run_name is None:
+            sys.exit("Error: --resume needs the name of the run to resume (--run-name)")
+        if "{" in run_name and "}" in run_name:
+            found = find_matching_runfolder(os.path.join(args.base, "runs"), run_name)
+            # nothing to resume yet: a new run
+            run_name = found if found is not None else resolve_run_name(run_name)
     else:
         run_name = resolve_run_name(run_name)
     

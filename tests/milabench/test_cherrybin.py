@@ -584,3 +584,34 @@ def test_prepare_subset_uses_per_bench_checkout(tmp_path, monkeypatch):
     assert Prepare.execute(args) == 0
     assert calls == ["one"]
     assert (out_data / "v.bin").read_text() == "v"
+
+
+def test_prepare_subset_with_a_bench_without_files(tmp_path, monkeypatch, capsys):
+    """A bench whose prepare downloads nothing (bert) has no entry in the archive: a subset
+    checkout that selects it warns and goes on, as the full archive checkout does."""
+    from milabench.cli.cherrybin.prepare import Prepare
+
+    src = DummyPack("vllm", tmp_path / "src" / "data", tmp_path / "src" / "cache")
+    other = DummyPack("dinov2", tmp_path / "src" / "data", tmp_path / "src" / "cache")
+    isolate_pack_dirs(src)
+    isolate_pack_dirs(other)
+    _write(src.dirs.data / "v.bin", "v")
+    _write(other.dirs.data / "d.bin", "d")
+    db = tmp_path / "archive.db"
+    update_files(str(db), [("vllm", pack_roots(src)), ("dinov2", pack_roots(other))])
+
+    out_data = tmp_path / "node" / "data"
+    out_cache = tmp_path / "node" / "cache"
+    packs = {
+        "vllm": DummyPack("vllm", out_data, out_cache),
+        "bert-fp16": DummyPack("bert-fp16", out_data, out_cache),
+    }
+    monkeypatch.setattr(
+        "milabench.cli.cherrybin.prepare.get_multipack",
+        lambda *a, **k: SimpleNamespace(packs=packs),
+    )
+
+    args = SimpleNamespace(shared=str(db), cache="", base=str(tmp_path / "node"), no_stream=False)
+    assert Prepare.execute(args) == 0
+    assert (out_data / "v.bin").read_text() == "v"
+    assert "nothing to check out for bert-fp16" in capsys.readouterr().out

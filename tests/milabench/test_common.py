@@ -487,7 +487,27 @@ class TestGetMultipackErrors:
             with patch("milabench.common.assemble_config", return_value={}):
                 with patch("milabench.common.resume_as_bench_selector", return_value={}):
                     _get_multipack(args=args, run_name="run_{time}")
-                    mock_find.assert_called_once_with("/tmp/base", "run_{time}")
+                    mock_find.assert_called_once_with("/tmp/base/runs", "run_{time}")
+
+    def test_resume_without_run_name_exits(self):
+        args = CommonArguments()
+        args.config = "/fake/config.yaml"
+        args.base = "/tmp/base"
+        args.resume = True
+        with pytest.raises(SystemExit, match="--run-name"):
+            _get_multipack(args=args, run_name=None)
+
+    def test_resume_pattern_without_match_starts_a_new_run(self):
+        args = CommonArguments()
+        args.config = "/fake/config.yaml"
+        args.base = "/tmp/base"
+        args.resume = True
+        with patch("milabench.common.find_matching_runfolder", return_value=None):
+            with patch("milabench.common.assemble_config", return_value={}) as assemble:
+                with patch("milabench.common.resume_as_bench_selector", return_value={}):
+                    _get_multipack(args=args, run_name="run.{time}")
+        run_name = assemble.call_args[0][0]
+        assert run_name.startswith("run.") and "{" not in run_name
 
     def test_return_config_flag(self):
         args = CommonArguments()

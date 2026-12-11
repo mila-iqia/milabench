@@ -192,7 +192,13 @@ class Prepare(Command):
                                 io_chunk=io_chunk,
                                 stream=stream,
                             )
-                    except (FileNotFoundError, KeyError) as exc:
+                    except KeyError as exc:
+                        # the archive keeps no entry for a bench whose prepare downloads nothing
+                        # (bert builds its model from a config): nothing to check out, as in the
+                        # full archive checkout. A bench that needed data fails when it runs.
+                        print(f"[cherrybin] warning: {exc.args[0] if exc.args else exc}, nothing to check out for {name}")
+                        continue
+                    except FileNotFoundError as exc:
                         print(f"error: {exc}")
                         errors += 1
                         continue

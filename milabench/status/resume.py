@@ -29,31 +29,62 @@ def _expected_logfiles(packs, repeat):
     return files
 
 
-def is_run_complete(runfolder, logfiles, missing=None):
-    from ..report.read import fetch_benchmark_status
+def retry_failed_default():
+    """Rerun on resume the benchmarks that ended with an error too (not only the interrupted ones):
+    MILABENCH_RESUME_RETRY_FAILED=1"""
+    return os.getenv("MILABENCH_RESUME_RETRY_FAILED", "0") == "1"
+
+
+def is_run_complete(runfolder, logfiles, missing=None, retry_failed=True):
+    """True when none of `logfiles` needs to run again; `missing` gets the ones that do.
+
+    A log needs to run again when it is missing or was interrupted (no end event: the job was
+    preempted or killed). A benchmark that ended with an error only when `retry_failed`.
+    """
+    from ..report import read
 
     if missing is None:
         missing = []
-    
+
     for logfile in logfiles:
         full_path = os.path.join(runfolder, logfile)
 
-        # Check if the log exists
         if not os.path.exists(full_path):
-            return False
+            missing.append(logfile)
+            continue
 
-        # Check if the logs are valid
-        match fetch_benchmark_status(full_path):
-            case "success":
-                pass
+        status = read.fetch_benchmark_status(full_path)
+        if status == "success" or (status == "failed" and not retry_failed):
+            continue
 
-            case _:
-                # If we only wanted the status we could shortcut here
-                # but if missing is specified that means we want
-                # the full list of the missing bench
-                missing.append(logfile)
+        missing.append(logfile)
 
     return len(missing) == 0
+
+
+# the files a benchmark writes in its run folder, one per pipe: <tag>.data, <tag>.stderr, ...
+LOG_PIPES = ("data", "stderr", "stdout")
+
+
+def set_aside_logs(runfolder, logfiles):
+    """Rename the logs of an attempt that runs again (<tag>.data -> <tag>.data.interrupted.<n>).
+
+    The logs are opened in append mode: the new attempt would be written after the interrupted
+    one, in the same file. Renamed, the reports and the publish (which read *.data) skip them.
+    """
+    moved = []
+    for logfile in logfiles:
+        tag = logfile[: -len(".data")] if logfile.endswith(".data") else logfile
+        for pipe in LOG_PIPES:
+            path = os.path.join(runfolder, f"{tag}.{pipe}")
+            if not os.path.exists(path):
+                continue
+            index = 1
+            while os.path.exists(f"{path}.interrupted.{index}"):
+                index += 1
+            os.rename(path, f"{path}.interrupted.{index}")
+            moved.append(path)
+    return moved
 
 
 def resume_from_files(packs, runfolder, repeat):
@@ -82,23 +113,40 @@ def full_run(packs, repeat):
 
 
 def find_matching_runfolder(base, run_name):
-    """Find run folder that match the run name pattern"""
+    """The run folder of `base` matching the run name pattern ("name.{time}"), None if there is none"""
 
     pattern = re.sub(r"\{[^}]+\}", "*", run_name)
 
     base = Path(base)
 
-    matches = list(base.glob(pattern))
+    matches = [m for m in base.glob(pattern) if m.is_dir()]
 
     if len(matches) > 1:
-        raise RuntimeError("Cannot reusme, found multiple matching runs")
+        raise RuntimeError(
+            f"Cannot resume, found multiple runs matching {run_name}: "
+            + ", ".join(sorted(m.name for m in matches))
+        )
+
+    if not matches:
+        return None
 
     return matches[0].name
 
 
-def resume_as_bench_selector(packs, base, run_name):
+def resume_as_bench_selector(packs, base, run_name, retry_failed=None):
+    """The packs of `packs` that still have to run in the run folder base/run_name.
+
+    Finished benchmarks are skipped (failed ones too, unless `retry_failed`,
+    default: MILABENCH_RESUME_RETRY_FAILED). The logs of the ones that run again are set aside first.
+    """
     from ..multi import make_execution_plan
     run_folder = os.path.join(base, run_name)
+
+    if retry_failed is None:
+        retry_failed = retry_failed_default()
+
+    if not os.path.isdir(run_folder):
+        syslog("Resume: no run folder {run_folder}, running everything", run_folder=run_folder)
 
     filtered_packs = {}
     for name, pack in packs.items():
@@ -111,10 +159,11 @@ def resume_as_bench_selector(packs, base, run_name):
         for exec in plan.executors:
             epack = exec.pack
             logfiles.append(epack.logfile("data").name)
-        
-        # 
-        if not is_run_complete(run_folder, logfiles):
+
+        if not is_run_complete(run_folder, logfiles, retry_failed=retry_failed):
             filtered_packs[name] = pack
+            if os.path.isdir(run_folder):
+                set_aside_logs(run_folder, logfiles)
         else:
             syslog(f"Skipping benchmark {name}, finished run found")
 
@@ -124,8 +173,10 @@ def resume_as_bench_selector(packs, base, run_name):
 def schedule_run(packs, base, run_name, repeat, resume):
     if "{"  in run_name and "}" in run_name:
         run_pat = run_name
-        run_name = find_matching_runfolder(base, run_name)
-        syslog("Found run to resume {run_pat} => {run_name}", run_pat=run_pat, run_name=run_name)
+        found = find_matching_runfolder(base, run_name)
+        if found is not None:
+            run_name = found
+            syslog("Found run to resume {run_pat} => {run_name}", run_pat=run_pat, run_name=run_name)
 
     runfolder = os.path.join(base, run_name)
 
