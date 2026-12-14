@@ -109,6 +109,191 @@ vllm-moe-code-gpus:
       # it OOMs right after the KV cache is allocated (1x8xH100_run_9e80e0cd)
       --gpu-memory-utilization: 0.88
 
+# -----------------------------------------------------------------------------
+# Large-model serving (moved from benchmarks/vllm/dev.yaml)
+#
+# One 8 GPU node, random prompts (1024 in / 128 out), 64 concurrent requests.
+# Same benchmark name on every vendor, vendor-optimal server: vLLM on CUDA,
+# ATOM on ROCm for Kimi-K3 / GLM-5.2 (variants), vLLM everywhere for Qwen3.8.
+# Besides the rate, each client pass logs a pass_summary event (output / total
+# tok/s, TTFT, TPOT, ITL by context position).
+# -----------------------------------------------------------------------------
+
+_serving:
+  inherits: _vllm
+  num_machines: 1
+  max_duration: 3600
+  plan:
+    method: njobs
+    n: 1
+
+  client:
+    argv:
+      --dataset-name: random
+      --request-rate: inf
+      --label: milabench
+      --backend: openai
+      --ready-check-timeout-sec: 3600
+      --trust-remote-code: true
+
+serving-moe-kimi-k3-mxfp4-gpus:
+  inherits: _serving
+  tags:
+    - inference
+    - vllm
+    - serving
+    - multigpu
+    - moe
+    - mxfp4
+  requires_capabilities:
+    - "arch in ('cuda', 'rocm')"
+    - "gpu.get('count', 0) >= 8"
+    # 198 GB per GPU at TP8 once loaded (MI355X, ATOM): needs 8x 288 GB. 8x B200 (8x 179 GiB)
+    # cannot hold it: use vllm-moe-kimi-k3-2.8t-mxfp4-nodes (2 nodes) there.
+    # gpu.capacity: MiB of one GPU
+    - "float(str(gpu.get('capacity') or 0).split()[0]) * gpu.get('count', 0) >= 1700000"
+  url: https://huggingface.co/moonshotai/Kimi-K3
+
+  client:
+    argv:
+      --num-prompts: 64
+      --max-concurrency: 64
+
+  variants:
+    cuda:
+      server:
+        backend: vllm
+        argv:
+          moonshotai/Kimi-K3: true
+          --trust-remote-code: true
+          --tensor-parallel-size: "{gpu_count}"
+          --max-model-len: 16384
+          --gpu-memory-utilization: 0.9
+      client:
+        argv:
+          --model: moonshotai/Kimi-K3
+
+    rocm:
+      server:
+        backend: atom
+        argv:
+          --model: moonshotai/Kimi-K3
+          -tp: "{gpu_count}"
+          --kv_cache_dtype: fp8
+          --trust-remote-code: true
+          --max-model-len: 16384
+          --max-num-seqs: 64
+          --max-num-batched-tokens: 16384
+          --gpu-memory-utilization: 0.93
+          --block-size: 128
+          --no-enable_prefix_caching: true
+          --enforce-eager: true
+          --online_quant_config: '{"global_quant_config":"ptpc_fp8","exclude_layer":["lm_head","model.embed_tokens","*self_attn.[qkv]_conv1d*","*self_attn.f_b_proj*","*block_sparse_moe.experts*","*block_sparse_moe.routed_expert_*","*vision_tower*","*mm_projector*"]}'
+      client:
+        argv:
+          --model: moonshotai/Kimi-K3
+
+# GLM-5.2 IndexShare MXFP4 (ATOM on MI355 — ROCm/ATOM recipes/GLM-5.md; vLLM on CUDA)
+serving-moe-glm52-mxfp4-gpus:
+  inherits: _serving
+  tags:
+    - inference
+    - vllm
+    - serving
+    - multigpu
+    - moe
+    - mxfp4
+    - indexshare
+  requires_capabilities:
+    - "arch in ('cuda', 'rocm')"
+    - "gpu.get('count', 0) >= 8"
+  url: https://huggingface.co/amd/GLM-5.2-MXFP4
+  env:
+    AITER_QUICK_REDUCE_QUANTIZATION: INT4
+    AITER_USE_FLYDSL_MOE_SORTING: '1'
+
+  client:
+    argv:
+      --num-prompts: 640
+      --max-concurrency: 64
+
+  variants:
+    # Same checkpoint as ROCm (Quark OCP MXFP4 experts). Not run on B200 yet: vLLM may only
+    # emulate Quark MXFP4 off gfx950 (dequantize to BF16), check the server log before using it.
+    cuda:
+      server:
+        backend: vllm
+        argv:
+          amd/GLM-5.2-MXFP4: true
+          --tensor-parallel-size: "{gpu_count}"
+          --trust-remote-code: true
+          --kv-cache-dtype: fp8
+          --max-num-seqs: 64
+          --max-num-batched-tokens: 16384
+          --no-enable-prefix-caching: true
+      client:
+        argv:
+          --model: amd/GLM-5.2-MXFP4
+
+    rocm:
+      server:
+        backend: atom
+        argv:
+          --model: amd/GLM-5.2-MXFP4
+          -tp: "{gpu_count}"
+          --kv_cache_dtype: fp8
+          --no-enable_prefix_caching: true
+          --max-num-seqs: 64
+          --max-num-batched-tokens: 16384
+          --enforce-eager: true
+          --online_quant_config: '{"global_quant_config":"ptpc_fp8","exclude_layer":["lm_head","model.embed_tokens","*.mlp.gate","*expert*"]}'
+      client:
+        argv:
+          --model: amd/GLM-5.2-MXFP4
+
+serving-qwen38-flash-next-fp8-gpus:
+  inherits: _serving
+  tags:
+    - inference
+    - vllm
+    - serving
+    - multigpu
+    - moe
+    - fp8
+  url: https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8
+
+  client:
+    argv:
+      --model: Qwen/Qwen3.8-Flash-Next-FP8
+      --num-prompts: 640
+      --max-concurrency: 64
+
+  server:
+    argv:
+      Qwen/Qwen3.8-Flash-Next-FP8: true
+      # moe/shared_expert_intermediate_size = 640: TP=8 shards it to 80, not a
+      # multiple of the FP8 block (128). Replicate attention, split the experts.
+      --tensor-parallel-size: 1
+      --data-parallel-size: "{gpu_count}"
+      --enable-expert-parallel: true
+      --max-model-len: 262144
+      --kv-cache-dtype: fp8
+      --enable-auto-tool-choice: true
+      --tool-call-parser: qwen3_coder
+      --reasoning-parser: qwen3
+
+  # one entry per arch: an arch missing from variants is skipped (milabench.capability)
+  variants:
+    cuda:
+      server:
+        backend: vllm
+    rocm:
+      server:
+        argv:
+          # vLLM's AMD Qwen4Exp QSA attention requires a BF16 main KV cache
+          --kv-cache-dtype: auto
+
+
 _inference:
   inherits: _defaults
   definition:  ../benchmarks/inference
